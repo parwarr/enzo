@@ -12,6 +12,7 @@ import time
 import anthropic
 from flask import Flask, jsonify, request
 
+import enzo_chat
 from enzo_chat import SLEEP_HINT, ask_claude, is_bye, is_wake, speak
 from enzo_motion import ACTIONS, FEELINGS, Motion
 
@@ -47,6 +48,9 @@ PAGE = """[[!doctype html]]
             color: #ccc; font-size: .95rem; }
   #status.busy { background: #f5a623; color: #000; } #status.done { background: #2e9e4f; color: #fff; }
   #status.err { background: #b00; color: #fff; }
+  button.sel { outline: 3px solid #2e9e4f; }
+  button.pick { background: #2b6cb0; }
+  .hint { color: #888; font-size: .85rem; margin: 0 0 8px; }
   .row { display: flex; flex-wrap: wrap; gap: 8px; }
 [[/style]][[/head]][[body]]
 [[h1]]Enzo[[/h1]][[div class="info" id="status"]][[/div]]
@@ -56,6 +60,14 @@ PAGE = """[[!doctype html]]
 [[button id="send"]]Senden[[/button]][[/form]]
 [[h2]]Gefühle[[/h2]][[div class="row" id="feel"]][[/div]]
 [[h2]]Bewegungen[[/h2]][[div class="row" id="act"]][[/div]]
+[[h2]]Stimme[[/h2]]
+[[p class="hint"]]Auf eine Stimme tippen: Enzo spricht eine Probe. Grün umrandet ist die
+gespeicherte Stimme.[[/p]]
+[[div class="row" id="voices"]][[/div]]
+[[p class="hint" style="margin-top:12px"]]Roboter-Effekt[[/p]]
+[[div class="row" id="fx"]][[/div]]
+[[div class="row" style="margin-top:12px"]]
+[[button id="savevoice" onclick="saveVoice(this)"]]Diese Stimme speichern[[/button]][[/div]]
 [[h2]]System[[/h2]][[div class="row"]]
 [[button class="grey" onclick="press(this, '/api/wake', 'Enzo wacht auf')"]]Aufwachen[[/button]]
 [[button class="grey" onclick="press(this, '/api/sleep', 'Enzo schläft ein')"]]Schlafen[[/button]]
@@ -99,6 +111,45 @@ for (const a in ACT) { const b = document.createElement('button'); b.className =
   b.textContent = a.replaceAll('_', ' '); b.title = ACT[a];
   b.onclick = () =]] press(b, '/api/action/' + a, 'Enzo ' + ACT[a]);
   document.getElementById('act').appendChild(b); }
+// ----- voice: tap = preview on Enzo's speaker, save = use it from now on -----
+const VOICES = %VOICES%, FXNAMES = ['aus', 'leicht', 'stark'];
+let savedVoice = %VOICE%, savedFx = %FX%, pickVoice = savedVoice, pickFx = savedFx;
+let voiceBusy = false;
+function drawVoice() {
+  for (const b of document.querySelectorAll('#voices button')) {
+    b.className = 'grey' + (b.dataset.v === pickVoice ? ' pick' : '') +
+                  (b.dataset.v === savedVoice ? ' sel' : ''); }
+  for (const b of document.querySelectorAll('#fx button')) {
+    b.className = 'grey' + (+b.dataset.fx === pickFx ? ' pick' : '') +
+                  (+b.dataset.fx === savedFx ? ' sel' : ''); }
+  document.getElementById('savevoice').disabled =
+    (pickVoice === savedVoice && pickFx === savedFx);
+}
+async function preview(b) {
+  if (voiceBusy) return;
+  voiceBusy = true; drawVoice(); b.classList.add('busy');
+  setStatus('Probe: ' + pickVoice + ', Effekt ' + FXNAMES[pickFx] + ' ...', 'busy');
+  try {
+    const d = await post('/api/voice/preview', {voice: pickVoice, fx: pickFx});
+    if (d.error) setStatus('Fehler: ' + d.error, 'err');
+    else setStatus('Probe fertig. Zum Behalten "Diese Stimme speichern" drücken.', 'done');
+  } catch (err) { setStatus('Keine Verbindung zu Enzo', 'err'); }
+  voiceBusy = false; drawVoice();
+}
+async function saveVoice(b) {
+  const d = await post('/api/voice', {voice: pickVoice, fx: pickFx});
+  if (d.error) { setStatus('Fehler: ' + d.error, 'err'); return; }
+  savedVoice = d.voice; savedFx = d.fx; drawVoice();
+  setStatus('Gespeichert: Enzo spricht jetzt mit ' + savedVoice + '.', 'done');
+}
+for (const v of VOICES) { const b = document.createElement('button'); b.textContent = v;
+  b.dataset.v = v; b.onclick = () =]] { if (!voiceBusy) { pickVoice = v; preview(b); } };
+  document.getElementById('voices').appendChild(b); }
+FXNAMES.forEach((n, i) =]] { const b = document.createElement('button'); b.textContent = n;
+  b.dataset.fx = i; b.onclick = () =]] { if (!voiceBusy) { pickFx = i; preview(b); } };
+  document.getElementById('fx').appendChild(b); });
+drawVoice();
+
 document.getElementById('f').onsubmit = async (e) =]] {
   e.preventDefault();
   const t = document.getElementById('t'), send = document.getElementById('send');
@@ -131,6 +182,9 @@ def index():
     return (PAGE.replace("%FEEL%", json.dumps(FEELINGS[1:]))
                 .replace("%ACT%", json.dumps(ACTIONS, ensure_ascii=False))
                 .replace("%AWAKE%", json.dumps(state["awake"]))
+                .replace("%VOICES%", json.dumps(enzo_chat.VOICES))
+                .replace("%VOICE%", json.dumps(enzo_chat.settings["voice"]))
+                .replace("%FX%", json.dumps(enzo_chat.settings["fx"]))
                 .replace("%HINT%", json.dumps(SLEEP_HINT, ensure_ascii=False)))
 
 
@@ -201,6 +255,36 @@ def action(name):
     motion.action(name)
     motion.jobs.join()
     return jsonify(ok=True)
+
+
+def read_voice():
+    data = request.get_json(silent=True) or {}
+    voice, fx = data.get("voice"), data.get("fx")
+    if voice not in enzo_chat.VOICES or fx not in (0, 1, 2):
+        return None, None
+    return voice, fx
+
+
+@app.post("/api/voice/preview")
+def voice_preview():
+    voice, fx = read_voice()
+    if voice is None:
+        return jsonify(error="Unbekannte Stimme"), 400
+    with chat_lock:               # never two voices at the same time
+        try:
+            speak(enzo_chat.VOICE_SAMPLE, voice=voice, fx=fx)
+        except Exception as err:
+            return jsonify(error=str(err)), 502
+    return jsonify(ok=True)
+
+
+@app.post("/api/voice")
+def voice_save():
+    voice, fx = read_voice()
+    if voice is None:
+        return jsonify(error="Unbekannte Stimme"), 400
+    enzo_chat.save_settings(voice, fx)
+    return jsonify(ok=True, voice=voice, fx=fx)
 
 
 @app.post("/api/wake")

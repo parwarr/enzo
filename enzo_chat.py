@@ -26,10 +26,31 @@ load_dotenv(os.path.expanduser("~/enzo/.env"))
 
 CLAUDE_MODEL = "claude-opus-5-5"
 TTS_MODEL = "gpt-4o-mini-tts"
-TTS_VOICE = os.getenv("ENZO_VOICE", "cedar")
 AUDIO_DEVICE = os.getenv("ENZO_AUDIO_DEVICE", "plughw:Headphones")
-# Robot effect with sox: 0 = off, 1 = light, 2 = strong
-ROBOT_FX = int(os.getenv("ENZO_ROBOT_FX", "0"))
+VOICES = ["alloy", "ash", "ballad", "cedar", "coral", "echo", "fable",
+          "marin", "nova", "onyx", "sage", "shimmer", "verse"]
+VOICE_SAMPLE = "Hallo, ich bin Enzo. So klinge ich mit dieser Stimme."
+
+# Voice settings: defaults from .env, changed in the web interface and
+# remembered in settings.json. fx = robot effect with sox: 0 off, 1 light, 2 strong
+SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.json")
+settings = {"voice": os.getenv("ENZO_VOICE", "cedar"),
+            "fx": int(os.getenv("ENZO_ROBOT_FX", "0"))}
+try:
+    with open(SETTINGS_FILE) as f:
+        saved = json.load(f)
+    if saved.get("voice") in VOICES:
+        settings["voice"] = saved["voice"]
+    if saved.get("fx") in (0, 1, 2):
+        settings["fx"] = saved["fx"]
+except (OSError, ValueError):
+    pass
+
+
+def save_settings(voice, fx):
+    settings["voice"], settings["fx"] = voice, fx
+    with open(SETTINGS_FILE, "w") as f:
+        json.dump(settings, f)
 
 SYSTEM_PROMPT = (
     "Du bist Enzo, ein freundlicher, neugieriger Roboterkopf aus einem "
@@ -115,30 +136,32 @@ def ask_claude(history):
     return data["antwort"], data["gefuehl"], data["bewegungen"][:3], response.content
 
 
-def speak(text):
+def speak(text, voice=None, fx=None):
     """Stream TTS audio (raw 24 kHz PCM), optionally through sox, into aplay."""
+    voice = voice or settings["voice"]
+    fx = settings["fx"] if fx is None else fx
     raw = ["-t", "raw", "-r", "24000", "-e", "signed", "-b", "16", "-c", "1"]
     player = subprocess.Popen(
         ["aplay", "-q", "-D", AUDIO_DEVICE, "-t", "raw",
          "-f", "S16_LE", "-r", "24000", "-c", "1"],
         stdin=subprocess.PIPE,
     )
-    sink, fx = player, None
-    if ROBOT_FX in SOX_FX and shutil.which("sox"):
-        fx = subprocess.Popen(["sox", "-q", *raw, "-", *raw, "-", *SOX_FX[ROBOT_FX]],
-                              stdin=subprocess.PIPE, stdout=player.stdin)
-        sink = fx
+    sink, sox = player, None
+    if fx in SOX_FX and shutil.which("sox"):
+        sox = subprocess.Popen(["sox", "-q", *raw, "-", *raw, "-", *SOX_FX[fx]],
+                               stdin=subprocess.PIPE, stdout=player.stdin)
+        sink = sox
     try:
         with tts.audio.speech.with_streaming_response.create(
-            model=TTS_MODEL, voice=TTS_VOICE, input=text,
+            model=TTS_MODEL, voice=voice, input=text,
             instructions=TTS_INSTRUCTIONS, response_format="pcm",
         ) as audio:
             for chunk in audio.iter_bytes(4096):
                 sink.stdin.write(chunk)
     finally:
-        if fx:
-            fx.stdin.close()
-            fx.wait()
+        if sox:
+            sox.stdin.close()
+            sox.wait()
         player.stdin.close()
         player.wait()
 
@@ -147,7 +170,7 @@ def main():
     motion = Motion(simulate="--sim" in sys.argv)
     motion.start(asleep=True)
     awake = False
-    if ROBOT_FX and not shutil.which("sox"):
+    if settings["fx"] and not shutil.which("sox"):
         print("[Hinweis] sox fehlt, Stimme ohne Robotereffekt (sudo apt install sox)")
 
     history = []
