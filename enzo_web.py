@@ -52,10 +52,6 @@ PAGE = """[[!doctype html]]
   button.sel { outline: 3px solid #2e9e4f; }
   button.pick { background: #2b6cb0; }
   .hint { color: #888; font-size: .85rem; margin: 0 0 8px; }
-  table { border-collapse: collapse; width: 100%; background: #1e2127; border-radius: 10px; }
-  td, th { padding: 7px 10px; text-align: right; font-size: .92rem; }
-  td:first-child, th:first-child { text-align: left; } th { color: #f66; }
-  tr.sum td { border-top: 1px solid #444; font-weight: bold; }
   .row { display: flex; flex-wrap: wrap; gap: 8px; }
 [[/style]][[/head]][[body]]
 [[h1]]Enzo[[/h1]][[div class="info" id="status"]][[/div]]
@@ -73,9 +69,6 @@ gespeicherte Stimme.[[/p]]
 [[div class="row" id="fx"]][[/div]]
 [[div class="row" style="margin-top:12px"]]
 [[button id="savevoice" onclick="saveVoice(this)"]]Diese Stimme speichern[[/button]][[/div]]
-[[h2]]Kosten (Schätzung)[[/h2]]
-[[table id="costs"]][[/table]]
-[[p class="hint" id="costnote"]][[/p]]
 [[h2]]System[[/h2]][[div class="row"]]
 [[button class="grey" onclick="press(this, '/api/wake', 'Enzo wacht auf')"]]Aufwachen[[/button]]
 [[button class="grey" onclick="press(this, '/api/sleep', 'Enzo schläft ein')"]]Schlafen[[/button]]
@@ -120,32 +113,6 @@ for (const a in ACT) { const b = document.createElement('button'); b.className =
   b.textContent = a.replaceAll('_', ' '); b.title = ACT[a];
   b.onclick = () =]] press(b, '/api/action/' + a, 'Enzo ' + ACT[a]);
   document.getElementById('act').appendChild(b); }
-// ----- costs -----
-const usd = (v) =]] '$' + v.toFixed(v [[ 1 ? 3 : 2);
-async function loadCosts() {
-  try {
-    const d = await (await fetch('/api/costs')).json(), h = d.heute, g = d.gesamt;
-    const rows = [
-      ['', 'Heute', 'Gesamt'],
-      ['Antworten von Enzo', h.antworten, g.antworten],
-      ['Claude (' + Math.round(g.input_tokens / 1000) + 'k rein, ' +
-        Math.round(g.output_tokens / 1000) + 'k raus)', usd(h.claude_usd), usd(g.claude_usd)],
-      ['Internet-Suchen (' + g.suchen + ')', usd(h.suche_usd), usd(g.suche_usd)],
-      ['Stimme (' + (g.tts_sekunden / 60).toFixed(1) + ' min)', usd(h.tts_usd), usd(g.tts_usd)],
-      ['Total', usd(h.total_usd), usd(g.total_usd)] ];
-    const t = document.getElementById('costs'); t.textContent = '';
-    rows.forEach((r, i) =]] { const tr = document.createElement('tr');
-      if (i === rows.length - 1) tr.className = 'sum';
-      r.forEach((c) =]] { const cell = document.createElement(i ? 'td' : 'th');
-        cell.textContent = c; tr.appendChild(cell); });
-      t.appendChild(tr); });
-    document.getElementById('costnote').textContent = 'Gezählt seit ' + d.seit +
-      ' auf diesem Pi. Geschätzt aus Tokens und Sprechzeit, die genaue Rechnung steht' +
-      ' in den Konsolen von Anthropic und OpenAI.';
-  } catch (err) {}
-}
-loadCosts();
-
 // ----- voice: tap = preview on Enzo's speaker, save = use it from now on -----
 const VOICES = %VOICES%, FXNAMES = ['aus', 'leicht', 'stark'];
 let savedVoice = %VOICE%, savedFx = %FX%, pickVoice = savedVoice, pickFx = savedFx;
@@ -168,7 +135,6 @@ async function preview(b) {
     const d = await post('/api/voice/preview', {voice: pickVoice, fx: pickFx});
     if (d.error) setStatus('Fehler: ' + d.error, 'err');
     else setStatus('Probe fertig. Zum Behalten "Diese Stimme speichern" drücken.', 'done');
-    loadCosts();
   } catch (err) { setStatus('Keine Verbindung zu Enzo', 'err'); }
   voiceBusy = false; drawVoice();
 }
@@ -206,7 +172,7 @@ document.getElementById('f').onsubmit = async (e) =]] {
       if (d.musik_fehler) line('info', 'Musik: ' + d.musik_fehler);
       if (!d.wach) line('info', 'Enzo ist eingeschlafen. Das Gespräch ist beendet.'); }
   } catch (err) { line('info', 'Fehler: ' + err); }
-  rest(); send.disabled = false; t.focus(); loadCosts();
+  rest(); send.disabled = false; t.focus();
 };
 [[/script]][[/body]][[/html]]""".replace("[[", "<").replace("]]", ">")
 
@@ -275,11 +241,6 @@ def chat():
                    musik_fehler=music_error,
                    claude_s=round(t1 - t0, 1), sprechen_s=round(t2 - t1, 1),
                    audio_fehler=audio_error, wach=state["awake"])
-
-
-@app.get("/api/costs")
-def costs():
-    return jsonify(enzo_chat.cost_overview())
 
 
 @app.post("/api/music/stop")
