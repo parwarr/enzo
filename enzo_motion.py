@@ -62,6 +62,7 @@ class Motion:
         self.mode = "idle"
         self.lid_rest = LID_OPEN
         self.asleep = False
+        self._life = False      # True while the life loop moves (can be interrupted)
         self.jobs = queue.Queue()
         self.running = True
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -121,6 +122,8 @@ class Motion:
             for ch, a in targets.items():
                 self._set(ch, start[ch] + (a - start[ch]) * k)
             time.sleep(0.02)
+            if self._life and not self.jobs.empty():
+                return            # a button or the chat wants to move: react at once
         if self.simulate:
             print("  [motion]", {ch: round(a) for ch, a in targets.items()})
 
@@ -258,6 +261,7 @@ class Motion:
         while self.running:
             try:
                 kind, arg = self.jobs.get(timeout=0.05)
+                self._life = False
                 if kind == "feel":
                     self._do_feel(arg)
                 elif kind == "gesture":
@@ -281,6 +285,11 @@ class Motion:
                     self._nod(10, 1.2)
                     self.asleep = True
                 self.jobs.task_done()
+                # hold the pose for a moment so the move is clearly visible
+                hold = time.time() + 1.2
+                next_look = max(next_look, hold)
+                next_head = max(next_head, hold)
+                next_blink = max(next_blink, time.time() + 0.6)
                 continue
             except queue.Empty:
                 pass
@@ -289,6 +298,7 @@ class Motion:
 
             now = time.time()
             mode = self.mode
+            self._life = True
             if mode != last_mode:
                 if mode == "thinking":
                     # look up to the side, as if thinking
@@ -333,6 +343,7 @@ class Motion:
                     # thinking: slow head tilt to the side
                     self._turn(random.uniform(-0.35, 0.35), 1.2)
                     next_head = now + random.uniform(2, 3.5)
+            self._life = False
 
 
 if __name__ == "__main__":

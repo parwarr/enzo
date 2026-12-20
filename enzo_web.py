@@ -39,6 +39,14 @@ PAGE = """[[!doctype html]]
   button { padding: 10px 14px; border-radius: 8px; border: 0; background: #e33;
            color: #fff; font-size: .95rem; cursor: pointer; }
   button.grey { background: #3a3f48; } button:disabled { opacity: .5; }
+  button { transition: transform .08s, background .15s, box-shadow .15s; }
+  button:active { transform: scale(.94); }
+  button.busy { background: #f5a623 !important; color: #000; box-shadow: 0 0 0 3px #f5a62355; }
+  button.done { background: #2e9e4f !important; }
+  #status { margin-top: 6px; padding: 8px 12px; border-radius: 8px; background: #1e2127;
+            color: #ccc; font-size: .95rem; }
+  #status.busy { background: #f5a623; color: #000; } #status.done { background: #2e9e4f; color: #fff; }
+  #status.err { background: #b00; color: #fff; }
   .row { display: flex; flex-wrap: wrap; gap: 8px; }
 [[/style]][[/head]][[body]]
 [[h1]]Enzo[[/h1]][[div class="info" id="status"]]bereit[[/div]]
@@ -49,9 +57,9 @@ PAGE = """[[!doctype html]]
 [[h2]]Gefühle[[/h2]][[div class="row" id="feel"]][[/div]]
 [[h2]]Bewegungen[[/h2]][[div class="row" id="act"]][[/div]]
 [[h2]]System[[/h2]][[div class="row"]]
-[[button class="grey" onclick="post('/api/wake')"]]Aufwachen[[/button]]
-[[button class="grey" onclick="post('/api/sleep')"]]Schlafen[[/button]]
-[[button class="grey" onclick="post('/api/reset')"]]Gespräch neu starten[[/button]][[/div]]
+[[button class="grey" onclick="press(this, '/api/wake', 'Enzo wacht auf')"]]Aufwachen[[/button]]
+[[button class="grey" onclick="press(this, '/api/sleep', 'Enzo schläft ein')"]]Schlafen[[/button]]
+[[button class="grey" onclick="press(this, '/api/reset', 'Gespräch neu gestartet')"]]Gespräch neu starten[[/button]][[/div]]
 [[script]]
 const FEEL = %FEEL%, ACT = %ACT%;
 const log = document.getElementById('log'), statusEl = document.getElementById('status');
@@ -62,17 +70,36 @@ async function post(url, body) {
                               body: JSON.stringify(body || {})});
   return r.json();
 }
+function setStatus(text, cls) { statusEl.textContent = text; statusEl.className = cls || ''; }
+let pending = 0;
+// Button turns orange while Enzo moves and green when he is done
+async function press(b, url, label) {
+  b.classList.remove('done'); b.classList.add('busy'); pending++;
+  setStatus(label + ' ...', 'busy');
+  try {
+    const d = await post(url);
+    b.classList.remove('busy');
+    if (d.error) { setStatus('Fehler: ' + d.error, 'err'); }
+    else { b.classList.add('done'); setTimeout(() =]] b.classList.remove('done'), 900);
+           setStatus(label + ': fertig', 'done'); }
+  } catch (err) { b.classList.remove('busy'); setStatus('Keine Verbindung zu Enzo', 'err'); }
+  pending--;
+  if (pending === 0) setTimeout(() =]] { if (pending === 0 && statusEl.className === 'done')
+    setStatus('bereit'); }, 1500);
+}
 for (const f of FEEL) { const b = document.createElement('button'); b.textContent = f;
-  b.onclick = () =]] post('/api/feel/' + f); document.getElementById('feel').appendChild(b); }
+  b.onclick = () =]] press(b, '/api/feel/' + f, 'Gefühl ' + f);
+  document.getElementById('feel').appendChild(b); }
 for (const a in ACT) { const b = document.createElement('button'); b.className = 'grey';
   b.textContent = a.replaceAll('_', ' '); b.title = ACT[a];
-  b.onclick = () =]] post('/api/action/' + a); document.getElementById('act').appendChild(b); }
+  b.onclick = () =]] press(b, '/api/action/' + a, 'Enzo ' + ACT[a]);
+  document.getElementById('act').appendChild(b); }
 document.getElementById('f').onsubmit = async (e) =]] {
   e.preventDefault();
   const t = document.getElementById('t'), send = document.getElementById('send');
   const text = t.value.trim(); if (!text) return;
   t.value = ''; send.disabled = true; line('du', 'Du: ' + text);
-  statusEl.textContent = 'Enzo denkt nach und spricht ...';
+  setStatus('Enzo denkt nach und spricht ...', 'busy');
   try {
     const d = await post('/api/chat', {text});
     if (d.error) line('info', 'Fehler: ' + d.error);
@@ -80,9 +107,15 @@ document.getElementById('f').onsubmit = async (e) =]] {
       line('info', '[' + d.gefuehl + '] ' + (d.bewegungen.join(', ') || 'keine Bewegung') +
            ' (Claude ' + d.claude_s + ' s, Sprechen ' + d.sprechen_s + ' s)'); }
   } catch (err) { line('info', 'Fehler: ' + err); }
-  statusEl.textContent = 'bereit'; send.disabled = false; t.focus();
+  setStatus('bereit'); send.disabled = false; t.focus();
 };
 [[/script]][[/body]][[/html]]""".replace("[[", "<").replace("]]", ">")
+
+
+def ensure_awake():
+    if not state["awake"]:
+        motion.wake_up()
+        state["awake"] = True
 
 
 @app.get("/")
@@ -98,9 +131,7 @@ def chat():
     if not text:
         return jsonify(error="Kein Text"), 400
     with chat_lock:
-        if not state["awake"]:
-            motion.wake_up()
-            state["awake"] = True
+        ensure_awake()
         motion.set_mode("thinking")
         history.append({"role": "user", "content": text})
         t0 = time.time()
@@ -136,7 +167,9 @@ def chat():
 def feel(name):
     if name not in FEELINGS:
         return jsonify(error="Unbekanntes Gefühl"), 404
+    ensure_awake()
     motion.feel(name)
+    motion.jobs.join()            # answer only when Enzo has finished the move
     return jsonify(ok=True)
 
 
@@ -144,7 +177,9 @@ def feel(name):
 def action(name):
     if name not in ACTIONS:
         return jsonify(error="Unbekannte Bewegung"), 404
+    ensure_awake()
     motion.action(name)
+    motion.jobs.join()
     return jsonify(ok=True)
 
 
@@ -152,12 +187,13 @@ def action(name):
 def wake():
     motion.wake_up()
     state["awake"] = True
+    motion.jobs.join()
     return jsonify(ok=True)
 
 
 @app.post("/api/sleep")
 def sleep():
-    motion.sleep(wait=False)
+    motion.sleep()
     state["awake"] = False
     return jsonify(ok=True)
 
