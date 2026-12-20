@@ -2,9 +2,12 @@
 """Enzo chat: type German, Claude answers with a feeling and a gesture,
 Enzo moves to match and speaks with a robot voice.
 
+Enzo starts asleep. "Hallo Enzo" wakes him, "Tschüss Enzo" ends the
+conversation and sends him back to sleep.
+
 Run:  python enzo_chat.py          (with servos)
       python enzo_chat.py --sim    (without servos, only prints moves)
-Quit: type "tschüss" or press Ctrl+C.
+Quit: press Ctrl+C.
 """
 import json
 import os
@@ -73,8 +76,22 @@ SOX_FX = {
         "overdrive", "4"],
 }
 
+SLEEP_HINT = 'Enzo schläft. Schreib "Hallo Enzo", um ihn zu wecken.'
+
 claude = anthropic.Anthropic()
 tts = OpenAI()
+
+
+def is_wake(text):
+    """True if the text contains the wake phrase "Hallo Enzo"."""
+    words = "".join(c if c.isalnum() else " " for c in text.lower()).split()
+    return any(a == "hallo" and b == "enzo" for a, b in zip(words, words[1:]))
+
+
+def is_bye(text):
+    """True if the text says goodbye (tschüss, tschüs, tschuess)."""
+    t = text.lower()
+    return "tschüs" in t or "tschues" in t
 
 
 def ask_claude(history):
@@ -128,13 +145,14 @@ def speak(text):
 
 def main():
     motion = Motion(simulate="--sim" in sys.argv)
-    motion.start()
-    motion.wake_up()
+    motion.start(asleep=True)
+    awake = False
     if ROBOT_FX and not shutil.which("sox"):
         print("[Hinweis] sox fehlt, Stimme ohne Robotereffekt (sudo apt install sox)")
 
     history = []
-    print("Enzo hört zu. Schreib etwas (tschüss = Ende).")
+    print('Enzo schläft. "Hallo Enzo" weckt ihn, "Tschüss Enzo" beendet das Gespräch. '
+          "Ctrl+C beendet das Programm.")
     try:
         while True:
             try:
@@ -143,6 +161,13 @@ def main():
                 break
             if not user_text:
                 continue
+
+            if not awake:
+                if not is_wake(user_text):
+                    print(f"  ({SLEEP_HINT})")
+                    continue
+                motion.wake_up()
+                awake = True
 
             motion.set_mode("thinking")
             history.append({"role": "user", "content": user_text})
@@ -176,12 +201,16 @@ def main():
             t2 = time.time()
             print(f"  (Claude {t1 - t0:.1f} s, Sprechen {t2 - t1:.1f} s)")
 
-            if user_text.lower().startswith("tschüss"):
-                break
+            if is_bye(user_text):
+                motion.sleep()
+                awake = False
+                history.clear()
+                print(f"  ({SLEEP_HINT})")
     except KeyboardInterrupt:
         print()
     finally:
-        motion.sleep()
+        if awake:
+            motion.sleep()
         motion.stop()
 
 

@@ -68,9 +68,16 @@ class Motion:
         self.thread = threading.Thread(target=self._run, daemon=True)
 
     # ---------- public API (called from the chat) ----------
-    def start(self):
-        # Center one servo after the other (power budget)
-        for ch, a in MID.items():
+    def start(self, asleep=False):
+        # Set one servo after the other (power budget)
+        pose = dict(MID)
+        if asleep:
+            # sleeping pose: lids closed, eyes down, head lowered
+            pose[LIDS] = LID_CLOSED
+            pose[PITCH] = MID[PITCH] - PITCH_UP * 0.4 * PITCH_RANGE
+            pose[NOD] = MID[NOD] + 10
+            self.asleep = True
+        for ch, a in pose.items():
             self._set(ch, a)
             time.sleep(0.3)
         self.thread.start()

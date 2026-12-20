@@ -12,14 +12,14 @@ import time
 import anthropic
 from flask import Flask, jsonify, request
 
-from enzo_chat import ask_claude, speak
+from enzo_chat import SLEEP_HINT, ask_claude, is_bye, is_wake, speak
 from enzo_motion import ACTIONS, FEELINGS, Motion
 
 app = Flask(__name__)
 motion = Motion(simulate="--sim" in sys.argv)
 history = []
 chat_lock = threading.Lock()      # one conversation turn at a time
-state = {"awake": True}
+state = {"awake": False}          # Enzo starts asleep, "Hallo Enzo" wakes him
 
 # The page is stored with [[ ]] instead of angle brackets and converted on load
 
@@ -49,10 +49,10 @@ PAGE = """[[!doctype html]]
   #status.err { background: #b00; color: #fff; }
   .row { display: flex; flex-wrap: wrap; gap: 8px; }
 [[/style]][[/head]][[body]]
-[[h1]]Enzo[[/h1]][[div class="info" id="status"]]bereit[[/div]]
+[[h1]]Enzo[[/h1]][[div class="info" id="status"]][[/div]]
 [[h2]]Gespräch[[/h2]]
 [[div id="log"]][[/div]]
-[[form id="f"]][[input id="t" placeholder="Schreib Enzo etwas ..." autocomplete="off" autofocus]]
+[[form id="f"]][[input id="t" placeholder="Hallo Enzo ..." autocomplete="off" autofocus]]
 [[button id="send"]]Senden[[/button]][[/form]]
 [[h2]]Gefühle[[/h2]][[div class="row" id="feel"]][[/div]]
 [[h2]]Bewegungen[[/h2]][[div class="row" id="act"]][[/div]]
@@ -70,7 +70,11 @@ async function post(url, body) {
                               body: JSON.stringify(body || {})});
   return r.json();
 }
+let awake = %AWAKE%;
+const HINT = %HINT%;
 function setStatus(text, cls) { statusEl.textContent = text; statusEl.className = cls || ''; }
+function rest() { setStatus(awake ? 'Enzo ist wach. "Tschüss Enzo" beendet das Gespräch.' : HINT); }
+rest();
 let pending = 0;
 // Button turns orange while Enzo moves and green when he is done
 async function press(b, url, label) {
@@ -79,13 +83,14 @@ async function press(b, url, label) {
   try {
     const d = await post(url);
     b.classList.remove('busy');
-    if (d.error) { setStatus('Fehler: ' + d.error, 'err'); }
+    if (d.wach !== undefined) awake = d.wach;
+    if (d.error) { setStatus(d.error, 'err'); }
     else { b.classList.add('done'); setTimeout(() =]] b.classList.remove('done'), 900);
            setStatus(label + ': fertig', 'done'); }
   } catch (err) { b.classList.remove('busy'); setStatus('Keine Verbindung zu Enzo', 'err'); }
   pending--;
   if (pending === 0) setTimeout(() =]] { if (pending === 0 && statusEl.className === 'done')
-    setStatus('bereit'); }, 1500);
+    rest(); }, 1500);
 }
 for (const f of FEEL) { const b = document.createElement('button'); b.textContent = f;
   b.onclick = () =]] press(b, '/api/feel/' + f, 'Gefühl ' + f);
@@ -102,27 +107,31 @@ document.getElementById('f').onsubmit = async (e) =]] {
   setStatus('Enzo denkt nach und spricht ...', 'busy');
   try {
     const d = await post('/api/chat', {text});
+    if (d.wach !== undefined) awake = d.wach;
     if (d.error) line('info', 'Fehler: ' + d.error);
+    else if (d.schlaeft) line('info', HINT);
     else { line('enzo', 'Enzo: ' + d.antwort);
       line('info', '[' + d.gefuehl + '] ' + (d.bewegungen.join(', ') || 'keine Bewegung') +
-           ' (Claude ' + d.claude_s + ' s, Sprechen ' + d.sprechen_s + ' s)'); }
+           ' (Claude ' + d.claude_s + ' s, Sprechen ' + d.sprechen_s + ' s)');
+      if (!d.wach) line('info', 'Enzo ist eingeschlafen. Das Gespräch ist beendet.'); }
   } catch (err) { line('info', 'Fehler: ' + err); }
-  setStatus('bereit'); send.disabled = false; t.focus();
+  rest(); send.disabled = false; t.focus();
 };
 [[/script]][[/body]][[/html]]""".replace("[[", "<").replace("]]", ">")
 
 
-def ensure_awake():
-    if not state["awake"]:
-        motion.wake_up()
-        state["awake"] = True
+def asleep_answer():
+    """Buttons do nothing while Enzo sleeps."""
+    return jsonify(error=SLEEP_HINT, wach=False), 409
 
 
 @app.get("/")
 def index():
     import json
     return (PAGE.replace("%FEEL%", json.dumps(FEELINGS[1:]))
-                .replace("%ACT%", json.dumps(ACTIONS, ensure_ascii=False)))
+                .replace("%ACT%", json.dumps(ACTIONS, ensure_ascii=False))
+                .replace("%AWAKE%", json.dumps(state["awake"]))
+                .replace("%HINT%", json.dumps(SLEEP_HINT, ensure_ascii=False)))
 
 
 @app.post("/api/chat")
@@ -131,7 +140,11 @@ def chat():
     if not text:
         return jsonify(error="Kein Text"), 400
     with chat_lock:
-        ensure_awake()
+        if not state["awake"]:
+            if not is_wake(text):
+                return jsonify(schlaeft=True, wach=False)
+            motion.wake_up()
+            state["awake"] = True
         motion.set_mode("thinking")
         history.append({"role": "user", "content": text})
         t0 = time.time()
@@ -157,17 +170,23 @@ def chat():
             audio_error = str(err)
         motion.set_mode("idle")
         t2 = time.time()
+        if is_bye(text):
+            # goodbye: end the conversation and sleep until the next "Hallo Enzo"
+            motion.sleep()
+            state["awake"] = False
+            history.clear()
     print(f"Du: {text}\nEnzo: {answer}\n  [{feeling}, {actions}]")
     return jsonify(antwort=answer, gefuehl=feeling, bewegungen=actions,
                    claude_s=round(t1 - t0, 1), sprechen_s=round(t2 - t1, 1),
-                   audio_fehler=audio_error)
+                   audio_fehler=audio_error, wach=state["awake"])
 
 
 @app.post("/api/feel/<name>")
 def feel(name):
     if name not in FEELINGS:
         return jsonify(error="Unbekanntes Gefühl"), 404
-    ensure_awake()
+    if not state["awake"]:
+        return asleep_answer()
     motion.feel(name)
     motion.jobs.join()            # answer only when Enzo has finished the move
     return jsonify(ok=True)
@@ -177,7 +196,8 @@ def feel(name):
 def action(name):
     if name not in ACTIONS:
         return jsonify(error="Unbekannte Bewegung"), 404
-    ensure_awake()
+    if not state["awake"]:
+        return asleep_answer()
     motion.action(name)
     motion.jobs.join()
     return jsonify(ok=True)
@@ -188,14 +208,16 @@ def wake():
     motion.wake_up()
     state["awake"] = True
     motion.jobs.join()
-    return jsonify(ok=True)
+    return jsonify(ok=True, wach=True)
 
 
 @app.post("/api/sleep")
 def sleep():
     motion.sleep()
     state["awake"] = False
-    return jsonify(ok=True)
+    with chat_lock:
+        history.clear()
+    return jsonify(ok=True, wach=False)
 
 
 @app.post("/api/reset")
@@ -206,11 +228,11 @@ def reset():
 
 
 if __name__ == "__main__":
-    motion.start()
-    motion.wake_up()
+    motion.start(asleep=True)
     print("Enzo Webinterface: http://parwar.local:5000")
     try:
         app.run(host="0.0.0.0", port=5000, threaded=True)
     finally:
-        motion.sleep()
+        if state["awake"]:
+            motion.sleep()
         motion.stop()

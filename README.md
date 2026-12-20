@@ -49,6 +49,8 @@ python enzo_chat.py      # oder: Chat im Terminal
 python enzo_motion.py    # nur Bewegungen zeigen, ohne Chat
 ```
 
+Enzo startet schlafend. Mit "Hallo Enzo" wacht er auf. Mit "Tschüss Enzo" endet das Gespräch und er schläft wieder ein, bis man ihn erneut weckt.
+
 Mit `--sim` laufen `enzo_web.py`, `enzo_chat.py` und `enzo_motion.py` ohne Servos. Die Bewegungen werden dann nur im Terminal ausgegeben.
 
 ## Einstellungen
