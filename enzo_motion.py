@@ -46,6 +46,7 @@ ACTIONS = {
     "nicken": "nickt (ja)",
     "kopfschuetteln": "schüttelt den Kopf (nein)",
     "umschauen": "schaut sich im Raum um",
+    "tanzen": "tanzt im Takt mit Kopf und Augen, solange er spricht oder singt",
 }
 
 
@@ -247,10 +248,29 @@ class Motion:
             self._do_gesture("ja")
         elif a == "kopfschuetteln":
             self._do_gesture("nein")
+        elif a == "tanzen":
+            for i in range(12):           # button in the web UI: a short dance
+                self._dance_step(i)
+            self._relax()
         elif a == "umschauen":
             self._eyes(0.7, 0.1, 0.2); self._turn(0.8, 1.0); time.sleep(0.6)
             self._eyes(-0.7, 0.1, 0.3); self._turn(-0.8, 1.6); time.sleep(0.6)
             self._eyes(0, 0, 0.3); self._turn(0, 1.0)
+
+    def _dance_step(self, i):
+        """One beat of the dance. Turn and nod alternate, never together."""
+        beat = i % 4
+        if beat == 0:
+            self._eyes(0.7, 0.2, 0.1)
+            self._turn(0.7, 0.35)
+        elif beat == 2:
+            self._eyes(-0.7, 0.2, 0.1)
+            self._turn(-0.7, 0.35)
+        else:
+            self._nod(9, 0.18)
+            self._nod(-3, 0.18)
+            if i % 8 == 7:
+                self._blink()
 
     def _relax(self):
         """Slowly back to neutral after an answer."""
@@ -265,6 +285,7 @@ class Motion:
         next_look = time.time() + 1
         next_head = time.time() + 1.5
         last_mode = self.mode
+        beat = 0
         while self.running:
             try:
                 kind, arg = self.jobs.get(timeout=0.05)
@@ -310,9 +331,15 @@ class Motion:
                 if mode == "thinking":
                     # look up to the side, as if thinking
                     self._eyes(random.choice([-0.5, 0.5]), 0.6, 0.35)
-                elif mode == "idle" and last_mode == "speaking":
+                elif mode == "idle" and last_mode in ("speaking", "dancing"):
                     self._relax()
                 last_mode = mode
+
+            if mode == "dancing":
+                self._dance_step(beat)
+                beat += 1
+                self._life = False
+                continue
 
             if now >= next_blink:
                 self._blink()

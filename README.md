@@ -17,7 +17,7 @@ Die zwei grossen Servos (Kanal 4 und 5) bewegen sich nie gleichzeitig.
 
 | Datei | Aufgabe |
 |---|---|
-| `enzo_motion.py` | Bewegungen: Blinzeln, Blicke, Gefühle und 16 einzelne Bewegungen |
+| `enzo_motion.py` | Bewegungen: Blinzeln, Blicke, Gefühle und 17 einzelne Bewegungen |
 | `enzo_chat.py` | Chat im Terminal: Claude wählt Antwort, Gefühl und Bewegungen |
 | `enzo_web.py` | Webinterface mit Chat und Knöpfen (Port 5000) |
 | `selftest.py` | Prüft HAT, Schlüssel, Internet und jeden Servo |

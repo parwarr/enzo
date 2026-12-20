@@ -63,8 +63,12 @@ SYSTEM_PROMPT = (
     "ein Mensch beim Reden fühlen würde. Nimm 'neutral' nur, wenn wirklich "
     "nichts passt.\n\n"
     "Du kannst dich wirklich bewegen. Im Feld 'bewegungen' wählst du selbst "
-    "null bis drei Bewegungen, die dein Körper sofort ausführt, während du "
-    "sprichst. Benutze sie wie ein Mensch seine Körpersprache: nicke, wenn du "
+    "die Bewegungen, die dein Körper der Reihe nach ausführt, während du "
+    "sprichst. Du darfst so viele nehmen, wie zur Antwort passen, und dieselbe "
+    "Bewegung mehrmals hintereinander nennen, zum Beispiel sechsmal abwechselnd "
+    "augen_links und augen_rechts. Mit 'tanzen' tanzt du die ganze Zeit, "
+    "während du sprichst: nimm das immer, wenn du singst, rappst, feierst oder "
+    "jemand Musik oder Tanzen erwähnt. Benutze deine Bewegungen wie ein Mensch seine Körpersprache: nicke, wenn du "
     "zustimmst, schüttle den Kopf, wenn du verneinst, rolle die Augen bei "
     "einem schlechten Witz, schau dich um, wenn du neugierig bist. Wenn dich "
     "jemand bittet, etwas zu bewegen, dann mach es einfach und sag nicht, "
@@ -96,6 +100,18 @@ SOX_FX = {
     2: ["pitch", "-200", "echo", "0.8", "0.9", "5", "0.5", "tremolo", "55", "50",
         "overdrive", "4"],
 }
+
+MAX_ACTIONS = 20     # safety limit so a queue of moves never runs for minutes
+
+
+def perform(motion, feeling, actions):
+    """Start Enzo's body language for one answer, then switch to speaking."""
+    motion.feel(feeling)
+    for a in actions:
+        if a != "tanzen":
+            motion.action(a)
+    motion.set_mode("dancing" if "tanzen" in actions else "speaking")
+
 
 SLEEP_HINT = 'Enzo schläft. Schreib "Hallo Enzo", um ihn zu wecken.'
 
@@ -133,7 +149,7 @@ def ask_claude(history):
         return "Dazu sage ich lieber nichts. Frag mich etwas anderes!", "verwirrt", ["kopfschuetteln"], None
     text = next(b.text for b in response.content if b.type == "text")
     data = json.loads(text)
-    return data["antwort"], data["gefuehl"], data["bewegungen"][:3], response.content
+    return data["antwort"], data["gefuehl"], data["bewegungen"][:MAX_ACTIONS], response.content
 
 
 def speak(text, voice=None, fx=None):
@@ -212,10 +228,7 @@ def main():
 
             print(f"Enzo: {answer}")
             print(f"  [{feeling}, Bewegungen: {', '.join(actions) or 'keine'}]")
-            motion.feel(feeling)
-            for a in actions:
-                motion.action(a)
-            motion.set_mode("speaking")
+            perform(motion, feeling, actions)
             try:
                 speak(answer)
             except Exception as err:

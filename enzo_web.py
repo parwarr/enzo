@@ -13,7 +13,7 @@ import anthropic
 from flask import Flask, jsonify, request
 
 import enzo_chat
-from enzo_chat import SLEEP_HINT, ask_claude, is_bye, is_wake, speak
+from enzo_chat import SLEEP_HINT, ask_claude, is_bye, is_wake, perform, speak
 from enzo_motion import ACTIONS, FEELINGS, Motion
 
 app = Flask(__name__)
@@ -213,10 +213,7 @@ def chat():
             history.append({"role": "assistant", "content": content})
         else:
             history.pop()
-        motion.feel(feeling)
-        for a in actions:
-            motion.action(a)
-        motion.set_mode("speaking")
+        perform(motion, feeling, actions)
         audio_error = None
         try:
             speak(answer)
