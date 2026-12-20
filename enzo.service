@@ -1,0 +1,19 @@
+# Starts Enzo when the Pi is switched on.
+# Install:  sudo cp ~/enzo/enzo.service /etc/systemd/system/
+#           sudo systemctl daemon-reload && sudo systemctl enable --now enzo
+# Change "parwar" below if the user on the Pi has another name.
+[Unit]
+Description=Enzo robot head
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+User=parwar
+WorkingDirectory=/home/parwar/enzo
+ExecStart=/home/parwar/enzo/venv/bin/python enzo_web.py
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

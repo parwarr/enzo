@@ -64,6 +64,7 @@ class Motion:
         self.lid_rest = LID_OPEN
         self.asleep = False
         self._life = False      # True while the life loop moves (can be interrupted)
+        self._abort = False     # True after the stop button: end the running move
         self.jobs = queue.Queue()
         self.running = True
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -106,6 +107,17 @@ class Motion:
         if wait:
             self.jobs.join()
 
+    def abort(self):
+        """Stop button: drop all waiting moves and end the running one at once."""
+        self._abort = True
+        try:
+            while True:
+                self.jobs.get_nowait()
+                self.jobs.task_done()
+        except queue.Empty:
+            pass
+        self.mode = "idle"
+
     def stop(self):
         self.running = False
         self.thread.join(timeout=3)
@@ -130,10 +142,16 @@ class Motion:
             for ch, a in targets.items():
                 self._set(ch, start[ch] + (a - start[ch]) * k)
             time.sleep(0.02)
-            if self._life and not self.jobs.empty():
-                return            # a button or the chat wants to move: react at once
+            if self._abort or (self._life and not self.jobs.empty()):
+                return            # stop button, or a button or the chat wants to move
         if self.simulate:
             print("  [motion]", {ch: round(a) for ch, a in targets.items()})
+
+    def _pause(self, seconds):
+        """Hold a pose. Ends early when the stop button is pressed."""
+        end = time.time() + seconds
+        while time.time() < end and not self._abort:
+            time.sleep(0.02)
 
     def _eyes(self, x=0.0, y=0.0, dur=0.25):
         """x, y from -1 to 1. x>0 = left, y>0 = up."""
@@ -175,13 +193,13 @@ class Motion:
             self._move({LIDS: LID_OPEN}, 0.05)
             self._eyes(0, 0.3, 0.08)
             self._nod(NOD_UP, 0.15)
-            time.sleep(0.4)
+            self._pause(0.4)
             self._nod(0, 0.6)
         elif f == "verwirrt":
             self.lid_rest = 90
             for x in (0.7, -0.7, 0.5, 0):
                 self._eyes(x, 0.2, 0.15)
-                time.sleep(0.1)
+                self._pause(0.1)
             self._turn(0.25, 0.4); self._turn(-0.2, 0.5); self._turn(0, 0.4)
         elif f == "traurig":
             self.lid_rest = 75
@@ -191,7 +209,7 @@ class Motion:
         elif f == "muede":
             self.lid_rest = 68
             self._move({LIDS: 60}, 0.6)
-            time.sleep(0.3)
+            self._pause(0.3)
             self._move({LIDS: 68}, 0.4)
             self._eyes(0, -0.3, 0.6)
 
@@ -209,13 +227,13 @@ class Motion:
     def _do_action(self, a):
         hold = 0.7
         if a == "augen_links":
-            self._eyes(0.9, 0, 0.25); time.sleep(hold)
+            self._eyes(0.9, 0, 0.25); self._pause(hold)
         elif a == "augen_rechts":
-            self._eyes(-0.9, 0, 0.25); time.sleep(hold)
+            self._eyes(-0.9, 0, 0.25); self._pause(hold)
         elif a == "augen_hoch":
-            self._eyes(0, 0.9, 0.25); time.sleep(hold)
+            self._eyes(0, 0.9, 0.25); self._pause(hold)
         elif a == "augen_runter":
-            self._eyes(0, -0.8, 0.25); time.sleep(hold)
+            self._eyes(0, -0.8, 0.25); self._pause(hold)
         elif a == "augen_hin_und_her":
             for _ in range(3):
                 self._eyes(0.9, 0, 0.12)
@@ -227,23 +245,23 @@ class Motion:
                 self._eyes(0.8 * math.sin(w), 0.8 * math.cos(w), 0.06)
             self._eyes(0, 0, 0.15)
         elif a == "blinzeln":
-            self._blink(); time.sleep(0.15); self._blink()
+            self._blink(); self._pause(0.15); self._blink()
         elif a == "augen_zu":
-            self._move({LIDS: LID_CLOSED}, 0.3); time.sleep(1.0)
+            self._move({LIDS: LID_CLOSED}, 0.3); self._pause(1.0)
             self._move({LIDS: self.lid_rest}, 0.4)
         elif a == "staunen":
             self._move({LIDS: LID_OPEN}, 0.05)
             self._eyes(0, 0.4, 0.1)
-            self._nod(NOD_UP, 0.2); time.sleep(0.8)
+            self._nod(NOD_UP, 0.2); self._pause(0.8)
             self._nod(0, 0.6)
         elif a == "kopf_links":
-            self._eyes(0.5, 0, 0.15); self._turn(0.9, 0.6); time.sleep(hold)
+            self._eyes(0.5, 0, 0.15); self._turn(0.9, 0.6); self._pause(hold)
         elif a == "kopf_rechts":
-            self._eyes(-0.5, 0, 0.15); self._turn(-0.9, 0.6); time.sleep(hold)
+            self._eyes(-0.5, 0, 0.15); self._turn(-0.9, 0.6); self._pause(hold)
         elif a == "kopf_hoch":
-            self._nod(NOD_UP, 0.5); time.sleep(hold)
+            self._nod(NOD_UP, 0.5); self._pause(hold)
         elif a == "kopf_runter":
-            self._nod(12, 0.6); time.sleep(hold)
+            self._nod(12, 0.6); self._pause(hold)
         elif a == "nicken":
             self._do_gesture("ja")
         elif a == "kopfschuetteln":
@@ -253,8 +271,8 @@ class Motion:
                 self._dance_step(i)
             self._relax()
         elif a == "umschauen":
-            self._eyes(0.7, 0.1, 0.2); self._turn(0.8, 1.0); time.sleep(0.6)
-            self._eyes(-0.7, 0.1, 0.3); self._turn(-0.8, 1.6); time.sleep(0.6)
+            self._eyes(0.7, 0.1, 0.2); self._turn(0.8, 1.0); self._pause(0.6)
+            self._eyes(-0.7, 0.1, 0.3); self._turn(-0.8, 1.6); self._pause(0.6)
             self._eyes(0, 0, 0.3); self._turn(0, 1.0)
 
     def _dance_step(self, i):
@@ -290,6 +308,7 @@ class Motion:
             try:
                 kind, arg = self.jobs.get(timeout=0.05)
                 self._life = False
+                self._abort = False
                 if kind == "feel":
                     self._do_feel(arg)
                 elif kind == "gesture":
@@ -299,7 +318,7 @@ class Motion:
                 elif kind == "wake":
                     self.asleep = False
                     self._move({LIDS: LID_CLOSED, NOD: MID[NOD] + 10}, 0.5)
-                    time.sleep(0.5)
+                    self._pause(0.5)
                     self._move({LIDS: LID_HALF}, 0.6)
                     self._blink(); self._blink()
                     self._move({LIDS: LID_OPEN}, 0.3)
@@ -320,7 +339,7 @@ class Motion:
                 next_blink = max(next_blink, time.time() + 0.6)
                 continue
             except queue.Empty:
-                pass
+                self._abort = False
             if self.asleep:
                 continue          # no blinking or looking around while asleep
 
@@ -352,7 +371,7 @@ class Motion:
             if now >= next_blink:
                 self._blink()
                 if random.random() < 0.15:
-                    time.sleep(0.15); self._blink()      # double blink
+                    self._pause(0.15); self._blink()      # double blink
                 gap = {"speaking": (1.5, 3.5), "thinking": (3, 6)}.get(mode, (2.5, 6))
                 next_blink = now + random.uniform(*gap)
 

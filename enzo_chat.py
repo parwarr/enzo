@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Enzo chat: type German, Claude answers with a feeling and a gesture,
-Enzo moves to match and speaks with a robot voice.
+"""Enzo chat: type German, Claude answers with a feeling and gestures,
+Enzo moves to match and speaks. This file also holds everything about
+sound: the speaker, the voice, speech recognition and the fallback sentences.
 
 Enzo starts asleep. "Hallo Enzo" wakes him, "Tschüss Enzo" ends the
 conversation and sends him back to sleep.
@@ -9,15 +10,20 @@ Run:  python enzo_chat.py          (with servos)
       python enzo_chat.py --sim    (without servos, only prints moves)
 Quit: press Ctrl+C.
 """
+import glob
+import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import threading
 import time
+import wave
 
 import anthropic
+import openai
 from dotenv import load_dotenv
 from openai import OpenAI
 
@@ -26,17 +32,20 @@ from enzo_motion import ACTIONS, FEELINGS, Motion
 load_dotenv(os.path.expanduser("~/enzo/.env"))
 
 CLAUDE_MODEL = "claude-opus-5-5"
-TTS_MODEL = "gpt-4o-mini-tts"
-AUDIO_DEVICE = os.getenv("ENZO_AUDIO_DEVICE", "plughw:Headphones")
+TTS_MODEL = os.getenv("ENZO_TTS_MODEL", "gpt-4o-mini-tts")
+STT_MODEL = os.getenv("ENZO_STT_MODEL", "gpt-transcribe")
+HERE = os.path.dirname(os.path.abspath(__file__))
 VOICES = ["alloy", "ash", "ballad", "cedar", "coral", "echo", "fable",
           "marin", "nova", "onyx", "sage", "shimmer", "verse"]
 VOICE_SAMPLE = "Hallo, ich bin Enzo. So klinge ich mit dieser Stimme."
 
-# Voice settings: defaults from .env, changed in the web interface and
-# remembered in settings.json. fx = robot effect with sox: 0 off, 1 light, 2 strong
-SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.json")
+# Settings: defaults from .env, changed in the web interface and remembered in
+# settings.json. fx = robot effect with sox: 0 off, 1 light, 2 strong.
+# output = speaker: "auto" or an ALSA device chosen in the web interface.
+SETTINGS_FILE = os.path.join(HERE, "settings.json")
 settings = {"voice": os.getenv("ENZO_VOICE", "cedar"),
-            "fx": int(os.getenv("ENZO_ROBOT_FX", "0"))}
+            "fx": int(os.getenv("ENZO_ROBOT_FX", "0")),
+            "output": "auto"}
 try:
     with open(SETTINGS_FILE) as f:
         saved = json.load(f)
@@ -44,14 +53,69 @@ try:
         settings["voice"] = saved["voice"]
     if saved.get("fx") in (0, 1, 2):
         settings["fx"] = saved["fx"]
+    if isinstance(saved.get("output"), str):
+        settings["output"] = saved["output"]
 except (OSError, ValueError):
     pass
 
 
-def save_settings(voice, fx):
-    settings["voice"], settings["fx"] = voice, fx
+def save_settings(**changes):
+    settings.update(changes)
     with open(SETTINGS_FILE, "w") as f:
         json.dump(settings, f)
+
+
+# ---------- sound cards: speaker and microphone are found by themselves ----------
+_card_cache = {}
+
+
+def _cards(tool):
+    """Sound cards from `aplay -l` or `arecord -l` as (card id, device, name)."""
+    hit = _card_cache.get(tool)
+    if hit and time.time() - hit[0] < 3:
+        return hit[1]
+    try:
+        out = subprocess.run([tool, "-l"], capture_output=True, text=True, timeout=5,
+                             env={**os.environ, "LC_ALL": "C"}).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    cards = [(m[1], m[3], m[2]) for m in
+             re.finditer(r"^card \d+: (\S+) \[(.*?)\], device (\d+):", out, re.M)]
+    _card_cache[tool] = (time.time(), cards)
+    return cards
+
+
+def output_devices():
+    """All speakers the Pi knows, for the list in the web interface."""
+    return [{"id": f"plughw:CARD={card},DEV={dev}", "name": name}
+            for card, dev, name in _cards("aplay")]
+
+
+def output_device():
+    """The speaker Enzo uses now.
+
+    Order: the output chosen in the web interface (if it is plugged in),
+    ENZO_AUDIO_DEVICE from .env, a USB speaker, the headphone jack.
+    """
+    chosen = settings["output"]
+    if chosen != "auto" and chosen in [d["id"] for d in output_devices()]:
+        return chosen
+    if os.getenv("ENZO_AUDIO_DEVICE"):
+        return os.environ["ENZO_AUDIO_DEVICE"]
+    microphones = {card for card, _, _ in _cards("arecord")}
+    for card, dev, _ in _cards("aplay"):
+        if card != "Headphones" and not card.startswith("vc4hdmi") and card not in microphones:
+            return f"plughw:CARD={card},DEV={dev}"
+    return "plughw:Headphones"
+
+
+def mic_device():
+    """The microphone: ENZO_MIC_DEVICE from .env or the first one plugged in. None = no mic."""
+    if os.getenv("ENZO_MIC_DEVICE"):
+        return os.environ["ENZO_MIC_DEVICE"]
+    cards = _cards("arecord")
+    return f"plughw:CARD={cards[0][0]},DEV={cards[0][1]}" if cards else None
+
 
 SYSTEM_PROMPT = (
     "Du bist Enzo, ein freundlicher, neugieriger Roboterkopf. Parwar hat dich "
@@ -166,11 +230,15 @@ def play_answer(motion, answer, say=None):
     motion.feel(answer["gefuehl"])
     try:
         for step in answer["schritte"]:
+            if cancel.is_set():
+                raise Stopped()
             moves = step["bewegungen"]
             if step["ablauf"] == "danach" and moves:
                 motion.set_mode("still")
                 if step["sagen"]:
                     say(step["sagen"])
+                if cancel.is_set():
+                    raise Stopped()
                 for a in moves:
                     motion.action(a)
                 motion.jobs.join()
@@ -185,10 +253,28 @@ def play_answer(motion, answer, say=None):
         motion.set_mode("idle")
 
 
-SLEEP_HINT = 'Enzo schläft. Schreib "Hallo Enzo", um ihn zu wecken.'
+SLEEP_HINT = 'Enzo schläft. Sag oder schreib "Hallo Enzo", um ihn zu wecken.'
+
+# Fixed sentences for problems. Their audio is saved on the Pi once (folder
+# cache/), so Enzo can still say them when the internet is gone.
+FALLBACKS = {
+    "offline": "Ich habe gerade keine Verbindung zum Internet. "
+               "Versuch es bitte gleich noch einmal.",
+    "fehler": "Da ist bei mir etwas schiefgelaufen. Frag mich bitte noch einmal.",
+}
+CACHE_DIR = os.path.join(HERE, "cache")
+
+
+class Stopped(Exception):
+    """The stop button was pressed while Enzo was speaking or moving."""
+
+
+cancel = threading.Event()      # set by the stop button, cleared by the next turn
+_players = set()                # running aplay and sox processes
+_players_lock = threading.Lock()
 
 claude = anthropic.Anthropic()
-tts = OpenAI()
+tts = OpenAI()                  # speech output and speech recognition
 
 
 def is_wake(text):
@@ -326,7 +412,7 @@ class Music:
         if not self.available():
             return "Für Musik fehlen mpv und yt-dlp (siehe README)."
         cmd = ["mpv", "--no-video", "--quiet", "--ytdl-format=bestaudio",
-               f"--audio-device=alsa/{AUDIO_DEVICE}", "--volume=85",
+               f"--audio-device=alsa/{output_device()}", "--volume=85",
                f"--term-playing-msg={self.PLAYING}",
                f"--length={seconds or MAX_MUSIC_SECONDS}", f"ytdl://ytsearch1:{query}"]
         with self.lock:
@@ -362,34 +448,119 @@ class Music:
             self.motion.set_mode("idle")
 
 
-def speak(text, voice=None, fx=None):
-    """Stream TTS audio (raw 24 kHz PCM), optionally through sox, into aplay."""
-    voice = voice or settings["voice"]
-    fx = settings["fx"] if fx is None else fx
+def _play(chunks, fx=0):
+    """Play raw 24 kHz PCM chunks with aplay, optionally through the sox effect."""
     raw = ["-t", "raw", "-r", "24000", "-e", "signed", "-b", "16", "-c", "1"]
     player = subprocess.Popen(
-        ["aplay", "-q", "-D", AUDIO_DEVICE, "-t", "raw",
+        ["aplay", "-q", "-D", output_device(), "-t", "raw",
          "-f", "S16_LE", "-r", "24000", "-c", "1"],
         stdin=subprocess.PIPE,
     )
-    sink, sox = player, None
+    procs = [player]
     if fx in SOX_FX and shutil.which("sox"):
-        sox = subprocess.Popen(["sox", "-q", *raw, "-", *raw, "-", *SOX_FX[fx]],
-                               stdin=subprocess.PIPE, stdout=player.stdin)
-        sink = sox
+        procs.insert(0, subprocess.Popen(
+            ["sox", "-q", *raw, "-", *raw, "-", *SOX_FX[fx]],
+            stdin=subprocess.PIPE, stdout=player.stdin))
+    with _players_lock:
+        _players.update(procs)
     try:
-        with tts.audio.speech.with_streaming_response.create(
-            model=TTS_MODEL, voice=voice, input=text,
-            instructions=TTS_INSTRUCTIONS, response_format="pcm",
-        ) as audio:
-            for chunk in audio.iter_bytes(4096):
-                sink.stdin.write(chunk)
+        for chunk in chunks:
+            if cancel.is_set():
+                raise Stopped()
+            procs[0].stdin.write(chunk)
+    except BrokenPipeError:
+        if cancel.is_set():
+            raise Stopped() from None
+        raise
     finally:
-        if sox:
-            sox.stdin.close()
-            sox.wait()
-        player.stdin.close()
-        player.wait()
+        for proc in procs:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            proc.wait()
+        with _players_lock:
+            _players.difference_update(procs)
+    if cancel.is_set():
+        raise Stopped()
+
+
+def stop_speaking():
+    """Stop button: be quiet at once."""
+    cancel.set()
+    with _players_lock:
+        procs = list(_players)
+    for proc in procs:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+
+def speak(text, voice=None, fx=None):
+    """Stream the TTS audio from OpenAI straight to the speaker."""
+    voice = voice or settings["voice"]
+    fx = settings["fx"] if fx is None else fx
+    with tts.audio.speech.with_streaming_response.create(
+        model=TTS_MODEL, voice=voice, input=text,
+        instructions=TTS_INSTRUCTIONS, response_format="pcm",
+    ) as audio:
+        _play(audio.iter_bytes(4096), fx)
+
+
+def prepare_fallbacks():
+    """Save the audio of the fallback sentences once, while the internet works."""
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    voice = settings["voice"]
+    for key, text in FALLBACKS.items():
+        path = os.path.join(CACHE_DIR, f"{key}-{voice}.pcm")
+        if os.path.exists(path):
+            continue
+        try:
+            with tts.audio.speech.with_streaming_response.create(
+                model=TTS_MODEL, voice=voice, input=text,
+                instructions=TTS_INSTRUCTIONS, response_format="pcm",
+            ) as audio:
+                data = b"".join(audio.iter_bytes(4096))
+            with open(path + ".tmp", "wb") as f:
+                f.write(data)
+            os.replace(path + ".tmp", path)
+        except Exception as err:
+            print(f"[Hinweis] Ausweichsatz '{key}' nicht gespeichert: {err}")
+            return
+
+
+def say_fallback(key):
+    """Say a fixed sentence from the cache, without internet. Returns its text."""
+    path = os.path.join(CACHE_DIR, f"{key}-{settings['voice']}.pcm")
+    if not os.path.exists(path):        # saved with another voice: better than silence
+        others = sorted(glob.glob(os.path.join(CACHE_DIR, f"{key}-*.pcm")))
+        path = others[0] if others else None
+    if path:
+        with open(path, "rb") as f:
+            data = f.read()
+        _play([data[i:i + 4096] for i in range(0, len(data), 4096)], settings["fx"])
+    return FALLBACKS[key]
+
+
+def transcribe(pcm, rate=16000):
+    """Speech to text with OpenAI. pcm is raw 16 bit mono audio of one sentence."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(pcm)
+
+    def request(**extra):
+        return tts.audio.transcriptions.create(
+            model=STT_MODEL, file=("frage.wav", buf.getvalue(), "audio/wav"), **extra)
+
+    try:
+        result = request(extra_body={"languages": ["de"]})
+    except openai.BadRequestError:
+        result = request()              # model without the language hint
+    return (getattr(result, "text", "") or "").strip()
 
 
 def main():
