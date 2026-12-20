@@ -1,6 +1,6 @@
 # Enzo
 
-Enzo ist ein Roboterkopf auf einem Raspberry Pi 3. Er bewegt Augen, Lider und Kopf, antwortet mit Claude und spricht über OpenAI TTS. IoT-Projekt an der gibb Bern (HF Informatik).
+Enzo ist ein Roboterkopf auf einem Raspberry Pi 3. Er bewegt Augen, Lider und Kopf, antwortet mit Claude und spricht über OpenAI TTS. Gebaut und programmiert von Parwar.
 
 ## Hardware
 
