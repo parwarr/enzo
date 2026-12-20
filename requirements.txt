@@ -1,0 +1,5 @@
+adafruit-circuitpython-servokit
+anthropic
+openai
+python-dotenv
+flask

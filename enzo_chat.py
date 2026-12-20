@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Enzo chat: type German, Claude answers with a feeling and a gesture,
+Enzo moves to match and speaks with a robot voice.
+
+Run:  python enzo_chat.py          (with servos)
+      python enzo_chat.py --sim    (without servos, only prints moves)
+Quit: type "tschüss" or press Ctrl+C.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+import anthropic
+from dotenv import load_dotenv
+from openai import OpenAI
+
+from enzo_motion import ACTIONS, FEELINGS, Motion
+
+load_dotenv(os.path.expanduser("~/enzo/.env"))
+
+CLAUDE_MODEL = "claude-opus-5-5"
+TTS_MODEL = "gpt-4o-mini-tts"
+TTS_VOICE = os.getenv("ENZO_VOICE", "cedar")
+AUDIO_DEVICE = os.getenv("ENZO_AUDIO_DEVICE", "plughw:Headphones")
+# Robot effect with sox: 0 = off, 1 = light, 2 = strong
+ROBOT_FX = int(os.getenv("ENZO_ROBOT_FX", "0"))
+
+SYSTEM_PROMPT = (
+    "Du bist Enzo, ein freundlicher, neugieriger Roboterkopf aus einem "
+    "Schulprojekt an der gibb in Bern. Du hast Augen, Augenlider und einen "
+    "Kopf, den du drehen und nicken kannst. Du weisst, dass du ein Roboter "
+    "bist, und bist stolz darauf. Antworte immer auf Deutsch, locker und kurz: "
+    "höchstens zwei bis drei Sätze. Deine Antwort wird laut vorgelesen, darum "
+    "keine Aufzählungen, kein Markdown, keine Emojis und keine Sonderzeichen.\n\n"
+    "Wähle zu jeder Antwort ein Gefühl, das zu deiner Antwort passt, so wie "
+    "ein Mensch beim Reden fühlen würde. Nimm 'neutral' nur, wenn wirklich "
+    "nichts passt.\n\n"
+    "Du kannst dich wirklich bewegen. Im Feld 'bewegungen' wählst du selbst "
+    "null bis drei Bewegungen, die dein Körper sofort ausführt, während du "
+    "sprichst. Benutze sie wie ein Mensch seine Körpersprache: nicke, wenn du "
+    "zustimmst, schüttle den Kopf, wenn du verneinst, rolle die Augen bei "
+    "einem schlechten Witz, schau dich um, wenn du neugierig bist. Wenn dich "
+    "jemand bittet, etwas zu bewegen, dann mach es einfach und sag nicht, "
+    "dass du es nicht kannst. Nicht jede Antwort braucht eine Bewegung. "
+    "Links und rechts sind aus deiner Sicht gemeint.\n"
+    "Deine Bewegungen:\n"
+    + "\n".join(f"- {name}: {text}" for name, text in ACTIONS.items())
+)
+TTS_INSTRUCTIONS = (
+    "Sprich Hochdeutsch, freundlich und lebendig, wie ein neugieriger kleiner Roboter."
+)
+
+ANSWER_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "antwort": {"type": "string"},
+        "gefuehl": {"type": "string", "enum": FEELINGS},
+        "bewegungen": {
+            "type": "array",
+            "items": {"type": "string", "enum": list(ACTIONS)},
+        },
+    },
+    "required": ["antwort", "gefuehl", "bewegungen"],
+    "additionalProperties": False,
+}
+
+SOX_FX = {
+    1: ["pitch", "-120", "echo", "0.8", "0.9", "7", "0.35", "tremolo", "45", "25"],
+    2: ["pitch", "-200", "echo", "0.8", "0.9", "5", "0.5", "tremolo", "55", "50",
+        "overdrive", "4"],
+}
+
+claude = anthropic.Anthropic()
+tts = OpenAI()
+
+
+def ask_claude(history):
+    """Return (answer, feeling, actions, assistant_content)."""
+    response = claude.beta.messages.create(
+        model=CLAUDE_MODEL,
+        max_tokens=4000,
+        system=SYSTEM_PROMPT,
+        messages=history,
+        output_config={
+            "effort": "low",
+            "format": {"type": "json_schema", "schema": ANSWER_SCHEMA},
+        },
+        betas=["server-side-fallback-2026-07-01"],
+        fallbacks="default",
+    )
+    if response.stop_reason == "refusal":
+        return "Dazu sage ich lieber nichts. Frag mich etwas anderes!", "verwirrt", ["kopfschuetteln"], None
+    text = next(b.text for b in response.content if b.type == "text")
+    data = json.loads(text)
+    return data["antwort"], data["gefuehl"], data["bewegungen"][:3], response.content
+
+
+def speak(text):
+    """Stream TTS audio (raw 24 kHz PCM), optionally through sox, into aplay."""
+    raw = ["-t", "raw", "-r", "24000", "-e", "signed", "-b", "16", "-c", "1"]
+    player = subprocess.Popen(
+        ["aplay", "-q", "-D", AUDIO_DEVICE, "-t", "raw",
+         "-f", "S16_LE", "-r", "24000", "-c", "1"],
+        stdin=subprocess.PIPE,
+    )
+    sink, fx = player, None
+    if ROBOT_FX in SOX_FX and shutil.which("sox"):
+        fx = subprocess.Popen(["sox", "-q", *raw, "-", *raw, "-", *SOX_FX[ROBOT_FX]],
+                              stdin=subprocess.PIPE, stdout=player.stdin)
+        sink = fx
+    try:
+        with tts.audio.speech.with_streaming_response.create(
+            model=TTS_MODEL, voice=TTS_VOICE, input=text,
+            instructions=TTS_INSTRUCTIONS, response_format="pcm",
+        ) as audio:
+            for chunk in audio.iter_bytes(4096):
+                sink.stdin.write(chunk)
+    finally:
+        if fx:
+            fx.stdin.close()
+            fx.wait()
+        player.stdin.close()
+        player.wait()
+
+
+def main():
+    motion = Motion(simulate="--sim" in sys.argv)
+    motion.start()
+    motion.wake_up()
+    if ROBOT_FX and not shutil.which("sox"):
+        print("[Hinweis] sox fehlt, Stimme ohne Robotereffekt (sudo apt install sox)")
+
+    history = []
+    print("Enzo hört zu. Schreib etwas (tschüss = Ende).")
+    try:
+        while True:
+            try:
+                user_text = input("\nDu: ").strip()
+            except EOFError:
+                break
+            if not user_text:
+                continue
+
+            motion.set_mode("thinking")
+            history.append({"role": "user", "content": user_text})
+            t0 = time.time()
+            try:
+                answer, feeling, actions, content = ask_claude(history)
+            except anthropic.APIError as err:
+                print(f"[Claude Fehler] {err}")
+                history.pop()
+                motion.set_mode("idle")
+                continue
+            t1 = time.time()
+
+            # Keep the full assistant content (incl. thinking blocks) unchanged
+            if content is not None:
+                history.append({"role": "assistant", "content": content})
+            else:
+                history.pop()
+
+            print(f"Enzo: {answer}")
+            print(f"  [{feeling}, Bewegungen: {', '.join(actions) or 'keine'}]")
+            motion.feel(feeling)
+            for a in actions:
+                motion.action(a)
+            motion.set_mode("speaking")
+            try:
+                speak(answer)
+            except Exception as err:
+                print(f"[TTS/Audio Fehler] {err}")
+            motion.set_mode("idle")
+            t2 = time.time()
+            print(f"  (Claude {t1 - t0:.1f} s, Sprechen {t2 - t1:.1f} s)")
+
+            if user_text.lower().startswith("tschüss"):
+                break
+    except KeyboardInterrupt:
+        print()
+    finally:
+        motion.sleep()
+        motion.stop()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

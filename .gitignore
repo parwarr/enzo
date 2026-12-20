@@ -1,0 +1,5 @@
+# Secrets: API keys stay only on the Pi
+.env
+venv/
+__pycache__/
+*.pyc
