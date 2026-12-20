@@ -25,6 +25,12 @@ Die zwei grossen Servos (Kanal 4 und 5) bewegen sich nie gleichzeitig.
 | `enzo.service` | Autostart beim Einschalten |
 | `selftest.py` | Prüft HAT, Schlüssel, Internet und jeden Servo |
 
+## Alles für den Nachbau
+
+- [`3d-modelle/`](3d-modelle/): alle Druckteile als STL, das OpenSCAD-Modell und die Druckeinstellungen
+- [`testskripte/`](testskripte/): die kleinen Skripte, mit denen jeder Servo beim Zusammenbau getestet und eingestellt wurde
+- Die Dateien im Hauptordner sind die fertige Software von Enzo
+
 ## Installation
 
 ```bash
