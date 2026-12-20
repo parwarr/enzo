@@ -335,6 +335,14 @@ class Motion:
                     self._relax()
                 last_mode = mode
 
+            if mode == "still":
+                # announcing the next trick: only blink, no other movement
+                if now >= next_blink:
+                    self._blink()
+                    next_blink = now + random.uniform(2, 4)
+                self._life = False
+                continue
+
             if mode == "dancing":
                 self._dance_step(beat)
                 beat += 1

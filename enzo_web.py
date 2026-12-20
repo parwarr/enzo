@@ -13,7 +13,7 @@ import anthropic
 from flask import Flask, jsonify, request
 
 import enzo_chat
-from enzo_chat import SLEEP_HINT, Music, ask_claude, is_bye, is_wake, perform, speak
+from enzo_chat import SLEEP_HINT, Music, ask_claude, is_bye, is_wake, play_answer, speak
 from enzo_motion import ACTIONS, FEELINGS, Motion
 
 app = Flask(__name__)
@@ -163,9 +163,11 @@ document.getElementById('f').onsubmit = async (e) =]] {
     if (d.wach !== undefined) awake = d.wach;
     if (d.error) line('info', 'Fehler: ' + d.error);
     else if (d.schlaeft) line('info', HINT);
-    else { line('enzo', 'Enzo: ' + d.antwort);
-      line('info', '[' + d.gefuehl + '] ' + (d.bewegungen.join(', ') || 'keine Bewegung') +
-           ' (Claude ' + d.claude_s + ' s, Sprechen ' + d.sprechen_s + ' s)');
+    else { for (const s of d.schritte) {
+        if (s.sagen) line('enzo', 'Enzo: ' + s.sagen);
+        if (s.bewegungen.length) line('info', (s.ablauf === 'danach' ? 'danach: ' : 'dabei: ') +
+                                              s.bewegungen.join(', ')); }
+      line('info', '[' + d.gefuehl + '] (Claude ' + d.claude_s + ' s, Antwort ' + d.sprechen_s + ' s)');
       if (d.musik) line('info', '♪ Enzo spielt: ' + d.musik + ' (stoppen: Knopf "Musik stoppen" oder neue Nachricht)');
       if (d.musik_fehler) line('info', 'Musik: ' + d.musik_fehler);
       if (!d.wach) line('info', 'Enzo ist eingeschlafen. Das Gespräch ist beendet.'); }
@@ -218,13 +220,11 @@ def chat():
             history.extend(new_messages)
         else:
             history.pop()
-        perform(motion, answer["gefuehl"], answer["bewegungen"])
         audio_error = None
         try:
-            speak(answer["antwort"])
+            play_answer(motion, answer, say=speak)
         except Exception as err:      # audio or TTS problem, still return the text
             audio_error = str(err)
-        motion.set_mode("idle")
         t2 = time.time()
         music_error = None
         if is_bye(text):
@@ -236,7 +236,7 @@ def chat():
             music_error = music.start(answer["musik"], answer["musik_sekunden"])
     print(f"Du: {text}\nEnzo: {answer['antwort']}\n  [{answer['gefuehl']}, {answer['bewegungen']}]")
     return jsonify(antwort=answer["antwort"], gefuehl=answer["gefuehl"],
-                   bewegungen=answer["bewegungen"],
+                   bewegungen=answer["bewegungen"], schritte=answer["schritte"],
                    musik=answer["musik"] if not music_error else "",
                    musik_fehler=music_error,
                    claude_s=round(t1 - t0, 1), sprechen_s=round(t2 - t1, 1),

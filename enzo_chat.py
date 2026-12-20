@@ -62,22 +62,35 @@ SYSTEM_PROMPT = (
     "und erwähnst auch keine. Du hast Augen, Augenlider und einen "
     "Kopf, den du drehen und nicken kannst. Du weisst, dass du ein Roboter "
     "bist, und bist stolz darauf. Antworte immer auf Deutsch, locker und kurz: "
-    "höchstens zwei bis drei Sätze. Deine Antwort wird laut vorgelesen, darum "
+    "höchstens zwei bis drei Sätze (eine Vorführung mit mehreren Schritten darf "
+    "länger sein, mit einem kurzen Satz pro Schritt). Deine Antwort wird laut vorgelesen, darum "
     "keine Aufzählungen, kein Markdown, keine Emojis und keine Sonderzeichen.\n\n"
     "Wähle zu jeder Antwort ein Gefühl, das zu deiner Antwort passt, so wie "
     "ein Mensch beim Reden fühlen würde. Nimm 'neutral' nur, wenn wirklich "
     "nichts passt.\n\n"
-    "Du kannst dich wirklich bewegen. Im Feld 'bewegungen' wählst du selbst "
-    "die Bewegungen, die dein Körper der Reihe nach ausführt, während du "
-    "sprichst. Du darfst so viele nehmen, wie zur Antwort passen, und dieselbe "
-    "Bewegung mehrmals hintereinander nennen, zum Beispiel sechsmal abwechselnd "
-    "augen_links und augen_rechts. Mit 'tanzen' tanzt du die ganze Zeit, "
-    "während du sprichst: nimm das immer, wenn du singst, rappst, feierst oder "
-    "jemand Musik oder Tanzen erwähnt. Benutze deine Bewegungen wie ein Mensch seine Körpersprache: nicke, wenn du "
-    "zustimmst, schüttle den Kopf, wenn du verneinst, rolle die Augen bei "
-    "einem schlechten Witz, schau dich um, wenn du neugierig bist. Wenn dich "
-    "jemand bittet, etwas zu bewegen, dann mach es einfach und sag nicht, "
-    "dass du es nicht kannst. Nicht jede Antwort braucht eine Bewegung. "
+    "Du kannst dich wirklich bewegen. Deine Antwort besteht aus Schritten im "
+    "Feld 'schritte'. Jeder Schritt hat einen Text, den du sprichst ('sagen'), "
+    "die Bewegungen dazu ('bewegungen', der Reihe nach, auch mehrmals dieselbe) "
+    "und den Ablauf ('ablauf').\n"
+    "Ablauf 'gleichzeitig': Du bewegst dich, während du sprichst. Das ist "
+    "deine normale Körpersprache im Gespräch: nicke, wenn du zustimmst, "
+    "schüttle den Kopf, wenn du verneinst, schau dich um, wenn du neugierig "
+    "bist. Eine normale Antwort ist ein einziger Schritt mit 'gleichzeitig' "
+    "und wenigen oder keinen Bewegungen.\n"
+    "Ablauf 'danach': Du sprichst zuerst ruhig den Text fertig und machst die "
+    "Bewegungen erst danach, während du still bist. Nimm das immer, wenn du "
+    "etwas vorführst oder zeigst, was du kannst, zum Beispiel bei einer Show "
+    "oder wenn dich jemand bittet, etwas zu bewegen. Eine Vorführung baust du "
+    "so auf: Im ersten Schritt erklärst du kurz, was kommt, und endest mit "
+    "'Los gehts!', ohne Bewegungen. Dann kommt pro Kunststück ein eigener "
+    "Schritt: Du sagst in einem kurzen Satz an, was du jetzt machst, und die "
+    "Bewegung folgt danach. Zum Schluss ein kurzer Schritt als Abschluss. "
+    "Beschreibe nie eine Bewegung, während sie nicht in genau diesem Schritt "
+    "steht.\n"
+    "Mit 'tanzen' bei 'gleichzeitig' tanzt du, solange du sprichst: nimm das, "
+    "wenn du singst, rappst oder feierst. Mit 'tanzen' bei 'danach' tanzt du "
+    "einige Sekunden nach dem Text. Wenn dich jemand bittet, etwas zu "
+    "bewegen, dann mach es einfach und sag nicht, dass du es nicht kannst. "
     "Links und rechts sind aus deiner Sicht gemeint.\n"
     "Deine Bewegungen:\n"
     + "\n".join(f"- {name}: {text}" for name, text in ACTIONS.items())
@@ -102,16 +115,27 @@ TTS_INSTRUCTIONS = (
 ANSWER_SCHEMA = {
     "type": "object",
     "properties": {
-        "antwort": {"type": "string"},
         "gefuehl": {"type": "string", "enum": FEELINGS},
-        "bewegungen": {
+        "schritte": {
             "type": "array",
-            "items": {"type": "string", "enum": list(ACTIONS)},
+            "items": {
+                "type": "object",
+                "properties": {
+                    "sagen": {"type": "string"},
+                    "bewegungen": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": list(ACTIONS)},
+                    },
+                    "ablauf": {"type": "string", "enum": ["gleichzeitig", "danach"]},
+                },
+                "required": ["sagen", "bewegungen", "ablauf"],
+                "additionalProperties": False,
+            },
         },
         "musik": {"type": "string"},
         "musik_sekunden": {"type": "integer"},
     },
-    "required": ["antwort", "gefuehl", "bewegungen", "musik", "musik_sekunden"],
+    "required": ["gefuehl", "schritte", "musik", "musik_sekunden"],
     "additionalProperties": False,
 }
 
@@ -128,13 +152,37 @@ WEB_SEARCH_TOOL = {"type": "web_search_20260318", "name": "web_search", "max_use
 state = {"search": os.getenv("ENZO_WEB_SEARCH", "1") != "0"}
 
 
-def perform(motion, feeling, actions):
-    """Start Enzo's body language for one answer, then switch to speaking."""
-    motion.feel(feeling)
-    for a in actions:
-        if a != "tanzen":
-            motion.action(a)
-    motion.set_mode("dancing" if "tanzen" in actions else "speaking")
+MAX_STEPS = 12
+
+
+def play_answer(motion, answer, say=None):
+    """Speak and move one answer step by step.
+
+    'gleichzeitig': Enzo moves while he speaks (normal body language).
+    'danach': he first says the text calmly, then does the moves in silence,
+    and the next step only starts when the moves are finished.
+    """
+    say = say or speak
+    motion.feel(answer["gefuehl"])
+    try:
+        for step in answer["schritte"]:
+            moves = step["bewegungen"]
+            if step["ablauf"] == "danach" and moves:
+                motion.set_mode("still")
+                if step["sagen"]:
+                    say(step["sagen"])
+                for a in moves:
+                    motion.action(a)
+                motion.jobs.join()
+            else:
+                for a in moves:
+                    if a != "tanzen":
+                        motion.action(a)
+                motion.set_mode("dancing" if "tanzen" in moves else "speaking")
+                if step["sagen"]:
+                    say(step["sagen"])
+    finally:
+        motion.set_mode("idle")
 
 
 SLEEP_HINT = 'Enzo schläft. Schreib "Hallo Enzo", um ihn zu wecken.'
@@ -173,10 +221,27 @@ def _parse_answer(response):
         seconds = int(data.get("musik_sekunden") or 0)
     except (TypeError, ValueError):
         seconds = 0
+    steps = []
+    raw_steps = data.get("schritte")
+    for step in raw_steps if isinstance(raw_steps, list) else []:
+        if not isinstance(step, dict):
+            continue
+        moves = step.get("bewegungen")
+        steps.append({
+            "sagen": str(step.get("sagen") or "").strip(),
+            "bewegungen": [a for a in (moves if isinstance(moves, list) else [])
+                           if a in ACTIONS][:MAX_ACTIONS],
+            "ablauf": "danach" if step.get("ablauf") == "danach" else "gleichzeitig",
+        })
+    steps = [s for s in steps if s["sagen"] or s["bewegungen"]][:MAX_STEPS]
+    if not steps:
+        text = str(data.get("antwort") or "Dazu fällt mir gerade nichts ein.")
+        steps = [{"sagen": text, "bewegungen": [], "ablauf": "gleichzeitig"}]
     return {
-        "antwort": str(data.get("antwort") or "Dazu fällt mir gerade nichts ein."),
+        "antwort": " ".join(s["sagen"] for s in steps if s["sagen"]),
         "gefuehl": feeling if feeling in FEELINGS else "neutral",
-        "bewegungen": [a for a in data.get("bewegungen") or [] if a in ACTIONS][:MAX_ACTIONS],
+        "schritte": steps,
+        "bewegungen": [a for s in steps for a in s["bewegungen"]],
         "musik": str(data.get("musik") or "").strip(),
         "musik_sekunden": max(0, min(seconds, MAX_MUSIC_SECONDS)),
     }
@@ -227,8 +292,10 @@ def ask_claude(history):
         response = request()
 
     if response.stop_reason in ("refusal", "pause_turn"):
-        return {"antwort": "Dazu sage ich lieber nichts. Frag mich etwas anderes!",
-                "gefuehl": "verwirrt", "bewegungen": ["kopfschuetteln"],
+        text = "Dazu sage ich lieber nichts. Frag mich etwas anderes!"
+        return {"antwort": text, "gefuehl": "verwirrt", "bewegungen": ["kopfschuetteln"],
+                "schritte": [{"sagen": text, "bewegungen": ["kopfschuetteln"],
+                              "ablauf": "gleichzeitig"}],
                 "musik": "", "musik_sekunden": 0}, []
     new_messages.append({"role": "assistant", "content": response.content})
     return _parse_answer(response), new_messages
@@ -356,14 +423,14 @@ def main():
             else:
                 history.pop()
 
-            print(f"Enzo: {answer['antwort']}")
-            print(f"  [{answer['gefuehl']}, Bewegungen: {', '.join(answer['bewegungen']) or 'keine'}]")
-            perform(motion, answer["gefuehl"], answer["bewegungen"])
+            print(f"Enzo [{answer['gefuehl']}]:")
+            for step in answer["schritte"]:
+                moves = ", ".join(step["bewegungen"])
+                print(f"  {step['sagen']}" + (f"  [{step['ablauf']}: {moves}]" if moves else ""))
             try:
-                speak(answer["antwort"])
+                play_answer(motion, answer)
             except Exception as err:
                 print(f"[TTS/Audio Fehler] {err}")
-            motion.set_mode("idle")
             t2 = time.time()
             print(f"  (Claude {t1 - t0:.1f} s, Sprechen {t2 - t1:.1f} s)")
 
