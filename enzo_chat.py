@@ -14,6 +14,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 import anthropic
@@ -76,6 +77,19 @@ SYSTEM_PROMPT = (
     "Links und rechts sind aus deiner Sicht gemeint.\n"
     "Deine Bewegungen:\n"
     + "\n".join(f"- {name}: {text}" for name, text in ACTIONS.items())
+    + "\n\n"
+    "Du kannst Musik aus dem Internet abspielen. Wenn jemand ein Lied, einen "
+    "Künstler oder Musik hören will, schreibst du ins Feld 'musik' die "
+    "Suchanfrage, zum Beispiel 'Katy Perry Roar'. Nach deiner Antwort läuft das "
+    "Lied über deinen Lautsprecher und du tanzt dazu von selbst. Sag in der "
+    "Antwort nur kurz an, was du spielst, und singe den Text nicht selbst. Wenn "
+    "eine Dauer genannt wird, schreibst du sie als Sekunden in 'musik_sekunden', "
+    "sonst 0 für das ganze Lied. Ohne Musikwunsch bleibt 'musik' leer.\n\n"
+    "Du kannst im Internet recherchieren. Benutze die Websuche, wenn jemand "
+    "etwas Aktuelles wissen will, dich um eine Recherche bittet oder du etwas "
+    "nicht sicher weisst. Fasse das Ergebnis in eigenen Worten in höchstens "
+    "vier Sätzen zusammen, ohne Links und ohne Quellenangaben. Für normale "
+    "Gespräche suchst du nicht."
 )
 TTS_INSTRUCTIONS = (
     "Sprich Hochdeutsch, freundlich und lebendig, wie ein neugieriger kleiner Roboter."
@@ -90,8 +104,10 @@ ANSWER_SCHEMA = {
             "type": "array",
             "items": {"type": "string", "enum": list(ACTIONS)},
         },
+        "musik": {"type": "string"},
+        "musik_sekunden": {"type": "integer"},
     },
-    "required": ["antwort", "gefuehl", "bewegungen"],
+    "required": ["antwort", "gefuehl", "bewegungen", "musik", "musik_sekunden"],
     "additionalProperties": False,
 }
 
@@ -102,6 +118,10 @@ SOX_FX = {
 }
 
 MAX_ACTIONS = 20     # safety limit so a queue of moves never runs for minutes
+MAX_MUSIC_SECONDS = 240
+# Claude searches the web itself when a question needs current facts or research
+WEB_SEARCH_TOOL = {"type": "web_search_20260318", "name": "web_search", "max_uses": 3}
+state = {"search": os.getenv("ENZO_WEB_SEARCH", "1") != "0"}
 
 
 def perform(motion, feeling, actions):
@@ -131,25 +151,129 @@ def is_bye(text):
     return "tschüs" in t or "tschues" in t
 
 
+def _parse_answer(response):
+    """Read Enzo's JSON answer from the last text block, tolerant of extra text."""
+    texts = [b.text for b in response.content if b.type == "text" and b.text.strip()]
+    raw = texts[-1] if texts else ""
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        try:
+            data = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
+        except ValueError:
+            data = {"antwort": " ".join(texts)}
+    if not isinstance(data, dict):
+        data = {"antwort": str(data)}
+    feeling = data.get("gefuehl")
+    try:
+        seconds = int(data.get("musik_sekunden") or 0)
+    except (TypeError, ValueError):
+        seconds = 0
+    return {
+        "antwort": str(data.get("antwort") or "Dazu fällt mir gerade nichts ein."),
+        "gefuehl": feeling if feeling in FEELINGS else "neutral",
+        "bewegungen": [a for a in data.get("bewegungen") or [] if a in ACTIONS][:MAX_ACTIONS],
+        "musik": str(data.get("musik") or "").strip(),
+        "musik_sekunden": max(0, min(seconds, MAX_MUSIC_SECONDS)),
+    }
+
+
 def ask_claude(history):
-    """Return (answer, feeling, actions, assistant_content)."""
-    response = claude.beta.messages.create(
-        model=CLAUDE_MODEL,
-        max_tokens=4000,
-        system=SYSTEM_PROMPT,
-        messages=history,
-        output_config={
-            "effort": "low",
-            "format": {"type": "json_schema", "schema": ANSWER_SCHEMA},
-        },
-        betas=["server-side-fallback-2026-07-01"],
-        fallbacks="default",
-    )
-    if response.stop_reason == "refusal":
-        return "Dazu sage ich lieber nichts. Frag mich etwas anderes!", "verwirrt", ["kopfschuetteln"], None
-    text = next(b.text for b in response.content if b.type == "text")
-    data = json.loads(text)
-    return data["antwort"], data["gefuehl"], data["bewegungen"][:MAX_ACTIONS], response.content
+    """Ask Claude. Returns (answer dict, assistant messages to add to the history).
+
+    Claude may search the web first (server tool). The message list is empty
+    when the request was declined; the caller then drops the user message.
+    """
+    messages = list(history)
+    new_messages = []
+
+    def request():
+        kwargs = dict(
+            model=CLAUDE_MODEL,
+            max_tokens=4000,
+            system=SYSTEM_PROMPT,
+            messages=messages,
+            output_config={
+                "effort": "low",
+                "format": {"type": "json_schema", "schema": ANSWER_SCHEMA},
+            },
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+        )
+        if state["search"]:
+            kwargs["tools"] = [WEB_SEARCH_TOOL]
+        return claude.beta.messages.create(**kwargs)
+
+    try:
+        response = request()
+    except anthropic.BadRequestError as err:
+        if not state["search"]:
+            raise
+        # web search not accepted on this account or model: go on without it
+        print(f"[Hinweis] Internet-Suche ausgeschaltet: {err}")
+        state["search"] = False
+        response = request()
+
+    for _ in range(5):      # a long search can pause: send it back unchanged to continue
+        if response.stop_reason != "pause_turn":
+            break
+        paused = {"role": "assistant", "content": response.content}
+        messages.append(paused)
+        new_messages.append(paused)
+        response = request()
+
+    if response.stop_reason in ("refusal", "pause_turn"):
+        return {"antwort": "Dazu sage ich lieber nichts. Frag mich etwas anderes!",
+                "gefuehl": "verwirrt", "bewegungen": ["kopfschuetteln"],
+                "musik": "", "musik_sekunden": 0}, []
+    new_messages.append({"role": "assistant", "content": response.content})
+    return _parse_answer(response), new_messages
+
+
+class Music:
+    """Plays a song from the internet with mpv + yt-dlp while Enzo dances."""
+
+    def __init__(self, motion):
+        self.motion = motion
+        self.proc = None
+        self.title = ""
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def available():
+        return bool(shutil.which("mpv") and shutil.which("yt-dlp"))
+
+    def playing(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def start(self, query, seconds=0):
+        """Start the first search hit for the query. Returns an error text or None."""
+        self.stop()
+        if not self.available():
+            return "Für Musik fehlen mpv und yt-dlp (siehe README)."
+        cmd = ["mpv", "--no-video", "--really-quiet", "--ytdl-format=bestaudio",
+               f"--audio-device=alsa/{AUDIO_DEVICE}", "--volume=85",
+               f"--length={seconds or MAX_MUSIC_SECONDS}", f"ytdl://ytsearch1:{query}"]
+        with self.lock:
+            self.proc = proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
+            self.title = query
+        self.motion.set_mode("dancing")
+        threading.Thread(target=self._wait, args=(proc,), daemon=True).start()
+        return None
+
+    def _wait(self, proc):
+        proc.wait()
+        with self.lock:
+            if self.proc is proc:           # song ended by itself
+                self.proc = None
+                self.motion.set_mode("idle")
+
+    def stop(self):
+        with self.lock:
+            proc, self.proc = self.proc, None
+        if proc and proc.poll() is None:
+            proc.terminate()
+            self.motion.set_mode("idle")
 
 
 def speak(text, voice=None, fx=None):
@@ -185,6 +309,7 @@ def speak(text, voice=None, fx=None):
 def main():
     motion = Motion(simulate="--sim" in sys.argv)
     motion.start(asleep=True)
+    music = Music(motion)
     awake = False
     if settings["fx"] and not shutil.which("sox"):
         print("[Hinweis] sox fehlt, Stimme ohne Robotereffekt (sudo apt install sox)")
@@ -208,11 +333,12 @@ def main():
                 motion.wake_up()
                 awake = True
 
+            music.stop()
             motion.set_mode("thinking")
             history.append({"role": "user", "content": user_text})
             t0 = time.time()
             try:
-                answer, feeling, actions, content = ask_claude(history)
+                answer, new_messages = ask_claude(history)
             except anthropic.APIError as err:
                 print(f"[Claude Fehler] {err}")
                 history.pop()
@@ -220,22 +346,26 @@ def main():
                 continue
             t1 = time.time()
 
-            # Keep the full assistant content (incl. thinking blocks) unchanged
-            if content is not None:
-                history.append({"role": "assistant", "content": content})
+            # Keep the full assistant content (thinking, search results) unchanged
+            if new_messages:
+                history.extend(new_messages)
             else:
                 history.pop()
 
-            print(f"Enzo: {answer}")
-            print(f"  [{feeling}, Bewegungen: {', '.join(actions) or 'keine'}]")
-            perform(motion, feeling, actions)
+            print(f"Enzo: {answer['antwort']}")
+            print(f"  [{answer['gefuehl']}, Bewegungen: {', '.join(answer['bewegungen']) or 'keine'}]")
+            perform(motion, answer["gefuehl"], answer["bewegungen"])
             try:
-                speak(answer)
+                speak(answer["antwort"])
             except Exception as err:
                 print(f"[TTS/Audio Fehler] {err}")
             motion.set_mode("idle")
             t2 = time.time()
             print(f"  (Claude {t1 - t0:.1f} s, Sprechen {t2 - t1:.1f} s)")
+
+            if answer["musik"] and not is_bye(user_text):
+                error = music.start(answer["musik"], answer["musik_sekunden"])
+                print(f"  [Musik: {error or answer['musik']}]")
 
             if is_bye(user_text):
                 motion.sleep()
@@ -245,6 +375,7 @@ def main():
     except KeyboardInterrupt:
         print()
     finally:
+        music.stop()
         if awake:
             motion.sleep()
         motion.stop()

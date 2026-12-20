@@ -13,11 +13,12 @@ import anthropic
 from flask import Flask, jsonify, request
 
 import enzo_chat
-from enzo_chat import SLEEP_HINT, ask_claude, is_bye, is_wake, perform, speak
+from enzo_chat import SLEEP_HINT, Music, ask_claude, is_bye, is_wake, perform, speak
 from enzo_motion import ACTIONS, FEELINGS, Motion
 
 app = Flask(__name__)
 motion = Motion(simulate="--sim" in sys.argv)
+music = Music(motion)
 history = []
 chat_lock = threading.Lock()      # one conversation turn at a time
 state = {"awake": False}          # Enzo starts asleep, "Hallo Enzo" wakes him
@@ -71,7 +72,8 @@ gespeicherte Stimme.[[/p]]
 [[h2]]System[[/h2]][[div class="row"]]
 [[button class="grey" onclick="press(this, '/api/wake', 'Enzo wacht auf')"]]Aufwachen[[/button]]
 [[button class="grey" onclick="press(this, '/api/sleep', 'Enzo schläft ein')"]]Schlafen[[/button]]
-[[button class="grey" onclick="press(this, '/api/reset', 'Gespräch neu gestartet')"]]Gespräch neu starten[[/button]][[/div]]
+[[button class="grey" onclick="press(this, '/api/reset', 'Gespräch neu gestartet')"]]Gespräch neu starten[[/button]]
+[[button class="grey" onclick="press(this, '/api/music/stop', 'Musik gestoppt')"]]Musik stoppen[[/button]][[/div]]
 [[script]]
 const FEEL = %FEEL%, ACT = %ACT%;
 const log = document.getElementById('log'), statusEl = document.getElementById('status');
@@ -164,6 +166,8 @@ document.getElementById('f').onsubmit = async (e) =]] {
     else { line('enzo', 'Enzo: ' + d.antwort);
       line('info', '[' + d.gefuehl + '] ' + (d.bewegungen.join(', ') || 'keine Bewegung') +
            ' (Claude ' + d.claude_s + ' s, Sprechen ' + d.sprechen_s + ' s)');
+      if (d.musik) line('info', '♪ Enzo spielt: ' + d.musik + ' (stoppen: Knopf "Musik stoppen" oder neue Nachricht)');
+      if (d.musik_fehler) line('info', 'Musik: ' + d.musik_fehler);
       if (!d.wach) line('info', 'Enzo ist eingeschlafen. Das Gespräch ist beendet.'); }
   } catch (err) { line('info', 'Fehler: ' + err); }
   rest(); send.disabled = false; t.focus();
@@ -199,37 +203,50 @@ def chat():
                 return jsonify(schlaeft=True, wach=False)
             motion.wake_up()
             state["awake"] = True
+        music.stop()
         motion.set_mode("thinking")
         history.append({"role": "user", "content": text})
         t0 = time.time()
         try:
-            answer, feeling, actions, content = ask_claude(history)
+            answer, new_messages = ask_claude(history)
         except anthropic.APIError as err:
             history.pop()
             motion.set_mode("idle")
             return jsonify(error=f"Claude: {err}"), 502
         t1 = time.time()
-        if content is not None:
-            history.append({"role": "assistant", "content": content})
+        if new_messages:
+            history.extend(new_messages)
         else:
             history.pop()
-        perform(motion, feeling, actions)
+        perform(motion, answer["gefuehl"], answer["bewegungen"])
         audio_error = None
         try:
-            speak(answer)
+            speak(answer["antwort"])
         except Exception as err:      # audio or TTS problem, still return the text
             audio_error = str(err)
         motion.set_mode("idle")
         t2 = time.time()
+        music_error = None
         if is_bye(text):
             # goodbye: end the conversation and sleep until the next "Hallo Enzo"
             motion.sleep()
             state["awake"] = False
             history.clear()
-    print(f"Du: {text}\nEnzo: {answer}\n  [{feeling}, {actions}]")
-    return jsonify(antwort=answer, gefuehl=feeling, bewegungen=actions,
+        elif answer["musik"]:
+            music_error = music.start(answer["musik"], answer["musik_sekunden"])
+    print(f"Du: {text}\nEnzo: {answer['antwort']}\n  [{answer['gefuehl']}, {answer['bewegungen']}]")
+    return jsonify(antwort=answer["antwort"], gefuehl=answer["gefuehl"],
+                   bewegungen=answer["bewegungen"],
+                   musik=answer["musik"] if not music_error else "",
+                   musik_fehler=music_error,
                    claude_s=round(t1 - t0, 1), sprechen_s=round(t2 - t1, 1),
                    audio_fehler=audio_error, wach=state["awake"])
+
+
+@app.post("/api/music/stop")
+def music_stop():
+    music.stop()
+    return jsonify(ok=True)
 
 
 @app.post("/api/feel/<name>")
@@ -294,6 +311,7 @@ def wake():
 
 @app.post("/api/sleep")
 def sleep():
+    music.stop()
     motion.sleep()
     state["awake"] = False
     with chat_lock:
@@ -314,6 +332,7 @@ if __name__ == "__main__":
     try:
         app.run(host="0.0.0.0", port=5000, threaded=True)
     finally:
+        music.stop()
         if state["awake"]:
             motion.sleep()
         motion.stop()

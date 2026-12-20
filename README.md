@@ -26,7 +26,7 @@ Die zwei grossen Servos (Kanal 4 und 5) bewegen sich nie gleichzeitig.
 
 ```bash
 sudo raspi-config        # Interface Options, I2C einschalten
-sudo apt install -y sox  # nur für den optionalen Stimmeffekt
+sudo apt install -y sox mpv   # sox: Stimmeffekt, mpv: Musik abspielen
 git clone https://github.com/parwarr/enzo.git ~/enzo
 cd ~/enzo
 python3 -m venv venv
@@ -50,6 +50,8 @@ python enzo_motion.py    # nur Bewegungen zeigen, ohne Chat
 ```
 
 Enzo startet schlafend. Mit "Hallo Enzo" wacht er auf. Mit "Tschüss Enzo" endet das Gespräch und er schläft wieder ein, bis man ihn erneut weckt.
+
+Enzo kann im Internet recherchieren (Websuche von Claude) und Lieder aus dem Internet abspielen (mpv mit yt-dlp). Zur Musik tanzt er. Die Musik stoppt mit dem Knopf "Musik stoppen" oder mit der nächsten Nachricht. Mit `ENZO_WEB_SEARCH=0` in `.env` ist die Websuche aus.
 
 Mit `--sim` laufen `enzo_web.py`, `enzo_chat.py` und `enzo_motion.py` ohne Servos. Die Bewegungen werden dann nur im Terminal ausgegeben.
 
