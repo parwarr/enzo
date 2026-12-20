@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import date
 
 import anthropic
 from dotenv import load_dotenv
@@ -46,6 +47,70 @@ try:
         settings["fx"] = saved["fx"]
 except (OSError, ValueError):
     pass
+
+
+# ---------- cost overview ----------
+# Prices in USD, used for an ESTIMATE only. The exact bill is in the consoles
+# of Anthropic and OpenAI. Change the numbers here if prices change.
+PRICES = {
+    "claude_input_per_mtok": 4.00,      # Claude Opus 5.5 input
+    "claude_output_per_mtok": 20.00,    # Claude Opus 5.5 output (incl. thinking)
+    "web_search_each": 0.01,            # per web search
+    "tts_per_minute": 0.015,            # gpt-4o-mini-tts, per minute of speech
+}
+USAGE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "usage.json")
+USAGE_KEYS = ("antworten", "input_tokens", "output_tokens", "suchen", "tts_sekunden")
+usage_lock = threading.Lock()
+try:
+    with open(USAGE_FILE) as f:
+        usage = json.load(f)
+    usage["tage"], usage["gesamt"]          # must both exist
+except (OSError, ValueError, KeyError, TypeError):
+    usage = {"gesamt": {}, "tage": {}}
+
+
+def add_usage(**amounts):
+    """Add token, search or speech amounts to today's and the total counters."""
+    with usage_lock:
+        today = usage["tage"].setdefault(date.today().isoformat(), {})
+        for key, value in amounts.items():
+            for bucket in (today, usage["gesamt"]):
+                bucket[key] = bucket.get(key, 0) + value
+        try:
+            with open(USAGE_FILE, "w") as f:
+                json.dump(usage, f)
+        except OSError:
+            pass
+
+
+def _cost(bucket):
+    row = {key: bucket.get(key, 0) for key in USAGE_KEYS}
+    row["claude_usd"] = (row["input_tokens"] * PRICES["claude_input_per_mtok"]
+                         + row["output_tokens"] * PRICES["claude_output_per_mtok"]) / 1e6
+    row["suche_usd"] = row["suchen"] * PRICES["web_search_each"]
+    row["tts_usd"] = row["tts_sekunden"] / 60 * PRICES["tts_per_minute"]
+    row["total_usd"] = row["claude_usd"] + row["suche_usd"] + row["tts_usd"]
+    return {k: round(v, 4) if isinstance(v, float) else v for k, v in row.items()}
+
+
+def cost_overview():
+    """Estimated costs for today and in total (since usage.json exists)."""
+    with usage_lock:
+        today = _cost(usage["tage"].get(date.today().isoformat(), {}))
+        total = _cost(usage["gesamt"])
+        first = min(usage["tage"]) if usage["tage"] else date.today().isoformat()
+    return {"heute": today, "gesamt": total, "seit": first, "preise": PRICES}
+
+
+def _count_claude(response):
+    u = getattr(response, "usage", None)
+    if u is None:
+        return
+    tokens_in = sum(getattr(u, k, 0) or 0 for k in
+                    ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+    tools = getattr(u, "server_tool_use", None)
+    add_usage(input_tokens=tokens_in, output_tokens=getattr(u, "output_tokens", 0) or 0,
+              suchen=getattr(tools, "web_search_requests", 0) or 0)
 
 
 def save_settings(voice, fx):
@@ -271,7 +336,9 @@ def ask_claude(history):
         )
         if state["search"]:
             kwargs["tools"] = [WEB_SEARCH_TOOL]
-        return claude.beta.messages.create(**kwargs)
+        result = claude.beta.messages.create(**kwargs)
+        _count_claude(result)
+        return result
 
     try:
         response = request()
@@ -298,11 +365,14 @@ def ask_claude(history):
                               "ablauf": "gleichzeitig"}],
                 "musik": "", "musik_sekunden": 0}, []
     new_messages.append({"role": "assistant", "content": response.content})
+    add_usage(antworten=1)
     return _parse_answer(response), new_messages
 
 
 class Music:
     """Plays a song from the internet with mpv + yt-dlp while Enzo dances."""
+
+    PLAYING = "ENZO_PLAYING"       # mpv prints this when playback begins
 
     def __init__(self, motion):
         self.motion = motion
@@ -322,22 +392,34 @@ class Music:
         self.stop()
         if not self.available():
             return "Für Musik fehlen mpv und yt-dlp (siehe README)."
-        cmd = ["mpv", "--no-video", "--really-quiet", "--ytdl-format=bestaudio",
+        cmd = ["mpv", "--no-video", "--quiet", "--ytdl-format=bestaudio",
                f"--audio-device=alsa/{AUDIO_DEVICE}", "--volume=85",
+               f"--term-playing-msg={self.PLAYING}",
                f"--length={seconds or MAX_MUSIC_SECONDS}", f"ytdl://ytsearch1:{query}"]
         with self.lock:
-            self.proc = proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
+            self.proc = proc = subprocess.Popen(
+                cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, errors="replace")
             self.title = query
-        self.motion.set_mode("dancing")
-        threading.Thread(target=self._wait, args=(proc,), daemon=True).start()
+        threading.Thread(target=self._watch, args=(proc,), daemon=True).start()
         return None
 
-    def _wait(self, proc):
+    def _watch(self, proc):
+        """Enzo waits calmly and only starts dancing when the sound really plays."""
+        started = False
+        for line in proc.stdout:
+            if not started and (self.PLAYING in line or line.startswith("AO:")):
+                started = True
+                with self.lock:
+                    if self.proc is proc:
+                        self.motion.set_mode("dancing")
         proc.wait()
         with self.lock:
             if self.proc is proc:           # song ended by itself
                 self.proc = None
                 self.motion.set_mode("idle")
+        if not started and proc.returncode not in (0, -15):
+            print("[Musik] Das Lied konnte nicht abgespielt werden.")
 
     def stop(self):
         with self.lock:
@@ -357,7 +439,7 @@ def speak(text, voice=None, fx=None):
          "-f", "S16_LE", "-r", "24000", "-c", "1"],
         stdin=subprocess.PIPE,
     )
-    sink, sox = player, None
+    sink, sox, sent = player, None, 0
     if fx in SOX_FX and shutil.which("sox"):
         sox = subprocess.Popen(["sox", "-q", *raw, "-", *raw, "-", *SOX_FX[fx]],
                                stdin=subprocess.PIPE, stdout=player.stdin)
@@ -369,7 +451,9 @@ def speak(text, voice=None, fx=None):
         ) as audio:
             for chunk in audio.iter_bytes(4096):
                 sink.stdin.write(chunk)
+                sent += len(chunk)
     finally:
+        add_usage(tts_sekunden=round(sent / 48000, 2))    # 24 kHz, 16 bit, mono
         if sox:
             sox.stdin.close()
             sox.wait()
