@@ -27,6 +27,7 @@ Die zwei grossen Servos (Kanal 4 und 5) bewegen sich nie gleichzeitig.
 
 ## Alles für den Nachbau
 
+- [`video/enzo_bewegungen.mp4`](video/enzo_bewegungen.mp4): Video von Enzos Bewegungen (ohne Ton)
 - [`3d-modelle/`](3d-modelle/): alle Druckteile als STL, das OpenSCAD-Modell und die Druckeinstellungen
 - [`testskripte/`](testskripte/): die kleinen Skripte, mit denen jeder Servo beim Zusammenbau getestet und eingestellt wurde
 - Die Dateien im Hauptordner sind die fertige Software von Enzo
